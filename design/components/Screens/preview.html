@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<link rel="stylesheet" href="../../tokens/keel-tokens.css">
+<link rel="stylesheet" href="../../components/keel-components.css"><meta charset="utf-8"><title>Screens — preview</title>
+<style>
+  .row { display: flex; gap: 32px; padding: 16px; align-items: flex-start; }
+  .cap { margin: 0 0 8px; }
+  .pad { padding: 0 16px; }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 48px; margin-top: 16px; }
+  .chart i { flex: 1; background: var(--navy-300); display: block; }
+  .chart i.hi { background: var(--primary); }
+</style>
+</head>
+<body>
+<div class="row">
+
+<!-- 1 · Overview, light -->
+<div>
+<p class="kl-cap cap">Overview · light</p>
+<div class="kl-phone" data-theme="light">
+  <div class="kl-statusbar"><span>9:41</span><span><span class="kl-i">signal_cellular_alt</span> <span class="kl-i">battery_full</span></span></div>
+  <div class="kl-screen">
+    <div class="kl-appbar is-large"><span class="kl-spacer"></span><button class="kl-iconbtn" aria-label="Rescan"><span class="kl-i">refresh</span></button><button class="kl-iconbtn" aria-label="More"><span class="kl-i">more_vert</span></button><h1 class="kl-appbar-title">pi-gateway</h1></div>
+    <div class="pad" style="padding-top:16px">
+      <div class="kl-card kl-card-featured">
+        <div class="kl-card-head"><span class="kl-cap">Throughput · eth0</span><span class="kl-badge success"><span class="kl-dot"></span>Online</span></div>
+        <div class="kl-metric">942<small>Mb/s</small></div>
+        <div class="chart" aria-hidden="true"><i style="height:30%"></i><i style="height:45%"></i><i style="height:38%"></i><i style="height:60%"></i><i style="height:52%"></i><i style="height:70%"></i><i style="height:64%"></i><i style="height:82%"></i><i style="height:76%"></i><i class="hi" style="height:94%"></i></div>
+      </div>
+    </div>
+    <div class="kl-overline">Interfaces</div>
+    <div class="kl-list">
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">lan</span><span class="kl-dot success"></span></span><div class="kl-row-text"><div class="kl-row-title">eth0</div><div class="kl-row-sub kl-mono">192.168.1.20</div></div><span class="kl-row-trail"><span class="kl-i">chevron_right</span></span></div>
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">wifi</span><span class="kl-dot warning"></span></span><div class="kl-row-text"><div class="kl-row-title">wlan0</div><div class="kl-row-sub">Home-5G · −71 dBm</div></div><span class="kl-row-trail"><span class="kl-bars is-weak" data-level="1"><i></i><i></i><i></i><i></i></span></span></div>
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">vpn_lock</span><span class="kl-dot danger"></span></span><div class="kl-row-text"><div class="kl-row-title">wg0</div><div class="kl-row-sub">Handshake failed</div></div><span class="kl-badge danger">Down</span></div>
+    </div>
+  </div>
+  <nav class="kl-tabbar"><a class="kl-tab is-active" href="#"><span class="kl-i fill">dashboard</span>Overview</a><a class="kl-tab" href="#"><span class="kl-i">devices</span>Devices</a><a class="kl-tab" href="#"><span class="kl-i">wifi</span>Wi-Fi</a><a class="kl-tab" href="#"><span class="kl-i">settings</span>Settings</a></nav>
+  <div class="kl-home"></div>
+</div>
+</div>
+
+<!-- 2 · Devices, dark -->
+<div>
+<p class="kl-cap cap">Devices · dark</p>
+<div class="kl-phone" data-theme="dark">
+  <div class="kl-statusbar"><span>9:41</span><span><span class="kl-i">signal_cellular_alt</span> <span class="kl-i">battery_full</span></span></div>
+  <div class="kl-screen">
+    <div class="kl-appbar"><h1 class="kl-appbar-title">Devices</h1><span class="kl-badge signal" style="margin-right:8px">14 on LAN</span></div>
+    <div class="pad kl-stack" style="padding-top:16px;padding-bottom:8px">
+      <span class="kl-input"><span class="kl-i sm">search</span><input placeholder="Name, IP or MAC" aria-label="Search devices"></span>
+      <div class="kl-seg is-block" role="group" aria-label="Filter"><button aria-pressed="true">All</button><button aria-pressed="false">Online</button><button aria-pressed="false">Blocked</button></div>
+    </div>
+    <div class="kl-overline">Online · 11</div>
+    <div class="kl-list">
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">laptop_mac</span><span class="kl-dot success"></span></span><div class="kl-row-text"><div class="kl-row-title">work-laptop</div><div class="kl-row-sub kl-mono">192.168.1.42 · a4:83:e7:1c:09:2f</div></div><span class="kl-row-trail kl-mono">88 Mb/s</span></div>
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">smartphone</span><span class="kl-dot success"></span></span><div class="kl-row-text"><div class="kl-row-title">Pixel 9</div><div class="kl-row-sub kl-mono">192.168.1.57</div></div><span class="kl-row-trail kl-mono">2 Mb/s</span></div>
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">tv</span><span class="kl-dot warning"></span></span><div class="kl-row-text"><div class="kl-row-title">Living room TV</div><div class="kl-row-sub">Weak signal</div></div><span class="kl-row-trail"><span class="kl-bars is-weak" data-level="1"><i></i><i></i><i></i><i></i></span></span></div>
+    </div>
+    <div class="kl-overline">Blocked · 1</div>
+    <div class="kl-list">
+      <div class="kl-row"><span class="kl-row-lead"><span class="kl-i">device_unknown</span><span class="kl-dot danger"></span></span><div class="kl-row-text"><div class="kl-row-title">Unknown device</div><div class="kl-row-sub kl-mono">3c:22:fb:90:11:ae</div></div><span class="kl-badge danger">Blocked</span></div>
+    </div>
+  </div>
+  <nav class="kl-tabbar"><a class="kl-tab" href="#"><span class="kl-i">dashboard</span>Overview</a><a class="kl-tab is-active" href="#"><span class="kl-i fill">devices</span>Devices</a><a class="kl-tab" href="#"><span class="kl-i">wifi</span>Wi-Fi</a><a class="kl-tab" href="#"><span class="kl-i">settings</span>Settings</a></nav>
+  <div class="kl-home"></div>
+</div>
+</div>
+
+<!-- 3 · Hotspot editor, light -->
+<div>
+<p class="kl-cap cap">Hotspot · light</p>
+<div class="kl-phone" data-theme="light">
+  <div class="kl-statusbar" style="background:var(--navy-800);color:#ffffff"><span>9:41</span><span><span class="kl-i">signal_cellular_alt</span> <span class="kl-i">battery_full</span></span></div>
+  <div class="kl-screen" style="display:flex;flex-direction:column">
+    <div class="kl-appbar is-navy"><button class="kl-iconbtn" aria-label="Close"><span class="kl-i">close</span></button><h1 class="kl-appbar-title">Hotspot</h1></div>
+    <div class="kl-list" style="border-top:0">
+      <div class="kl-row no-lead"><div class="kl-row-text"><div class="kl-row-title">Broadcast hotspot</div><div class="kl-row-sub">3 clients connected</div></div><button class="kl-switch" role="switch" aria-checked="true" aria-label="Broadcast hotspot"></button></div>
+    </div>
+    <div class="pad kl-stack" style="padding-top:20px;gap:16px">
+      <label class="kl-field"><span class="kl-field-label">Network name (SSID)</span><span class="kl-input"><input value="pi-hotspot" aria-label="SSID"></span></label>
+      <label class="kl-field"><span class="kl-field-label">Password</span><span class="kl-input is-focus"><span class="kl-i sm">lock</span><input type="password" value="correcthorse" aria-label="Password"><span class="kl-i sm">visibility</span></span><span class="kl-help">At least 8 characters. WPA3 when clients support it.</span></label>
+      <div class="kl-field"><span class="kl-field-label">Band</span><div class="kl-seg is-block" role="group" aria-label="Band"><button aria-pressed="false">2.4 GHz</button><button aria-pressed="true">5 GHz</button></div></div>
+      <label class="kl-field"><span class="kl-field-label">Gateway address</span><span class="kl-input mono"><input value="192.168.4.1" aria-label="Gateway address"></span></label>
+    </div>
+    <span class="kl-spacer"></span>
+    <div class="pad" style="padding-bottom:16px"><button class="kl-btn kl-btn-primary kl-btn-lg kl-btn-block">Save and restart hotspot</button></div>
+  </div>
+  <div class="kl-home"></div>
+</div>
+</div>
+
+</div>
+</body>
+</html>

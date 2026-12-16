@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<link rel="stylesheet" href="../../tokens/keel-tokens.css">
+<link rel="stylesheet" href="../../components/keel-components.css"><meta charset="utf-8"><title>StatusIndicator — preview</title></head>
+<body>
+<div class="kl-stack" style="padding:16px">
+  <div class="kl-stage" style="padding:0;gap:20px">
+    <span class="kl-status"><span class="kl-dot success"></span>Online</span>
+    <span class="kl-status"><span class="kl-dot warning"></span>Degraded</span>
+    <span class="kl-status"><span class="kl-dot danger"></span>Offline</span>
+    <span class="kl-status"><span class="kl-dot signal"></span>Scanning</span>
+    <span class="kl-status"><span class="kl-dot"></span>Unknown</span>
+  </div>
+  <div class="kl-stage" style="padding:0">
+    <span class="kl-badge success"><span class="kl-dot"></span>Connected</span>
+    <span class="kl-badge warning"><span class="kl-dot"></span>Weak</span>
+    <span class="kl-badge danger"><span class="kl-dot"></span>Down</span>
+    <span class="kl-badge signal">DHCP</span>
+    <span class="kl-badge">WPA3</span>
+    <span class="kl-badge primary">New</span>
+    <span class="kl-bars" data-level="4" aria-label="Signal excellent"><i></i><i></i><i></i><i></i></span>
+    <span class="kl-bars" data-level="2" aria-label="Signal fair"><i></i><i></i><i></i><i></i></span>
+    <span class="kl-bars is-weak" data-level="1" aria-label="Signal weak"><i></i><i></i><i></i><i></i></span>
+  </div>
+  <div class="kl-notice signal" style="max-width:420px"><span class="kl-i">info</span><div><b>Scanning 5 GHz channels</b><span class="kl-notice-body">This takes about 10 seconds.</span></div></div>
+</div>
+</body>
+</html>

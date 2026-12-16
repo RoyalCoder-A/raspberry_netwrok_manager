@@ -1,30 +1,33 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-
+import 'package:raspberry_network_manager/ble/presence_scanner.dart';
+import 'package:raspberry_network_manager/design_system/design_system.dart';
+import 'package:raspberry_network_manager/features/pi_list/pi_list_page.dart';
 import 'package:raspberry_network_manager/main.dart';
 
+import 'features/fakes.dart';
+
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
-
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+  testWidgets('App starts on the Pi list with the Keel theme', (tester) async {
+    final scanner = FakePresenceScanner();
+    await tester.pumpWidget(
+      App(repository: FakePiRepository([piA]), scanner: scanner),
+    );
+    await tester.pump();
     await tester.pump();
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    expect(find.byType(PiListPage), findsOneWidget);
+    expect(find.text('Pis'), findsOneWidget);
+    expect(find.text('pi-gateway'), findsOneWidget);
+
+    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.title, 'Pi Network Manager');
+    expect(app.theme, same(KeelTheme.light));
+    expect(app.darkTheme, same(KeelTheme.dark));
+    expect(app.themeMode, ThemeMode.system);
+
+    scanner.completeLast(const PresenceSeen({'AA:00'}));
+    await tester.pumpAndSettle();
+    expect(find.text('Available'), findsOneWidget);
   });
 }

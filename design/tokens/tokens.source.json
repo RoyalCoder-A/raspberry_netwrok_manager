@@ -1,0 +1,614 @@
+{
+ "name": "Keel",
+ "version": 1,
+ "color": {
+  "themes": [
+   {
+    "id": "light",
+    "name": "Light"
+   },
+   {
+    "id": "dark",
+    "name": "Dark"
+   }
+  ],
+  "tokens": [
+   {
+    "name": "navy-950",
+    "value": {
+     "light": "#050c1a"
+    },
+    "usage": "Deepest navy. Dark theme page ground reference; never for text."
+   },
+   {
+    "name": "navy-900",
+    "value": {
+     "light": "#0a1630"
+    },
+    "usage": "Deep navy for brand surfaces such as splash screens and the app icon ground."
+   },
+   {
+    "name": "navy-800",
+    "value": {
+     "light": "#12285a"
+    },
+    "usage": "THE brand navy. Same value as primary in light theme."
+   },
+   {
+    "name": "navy-700",
+    "value": {
+     "light": "#1c3a7e"
+    },
+    "usage": "Hover / pressed shade of brand navy in light theme."
+   },
+   {
+    "name": "navy-600",
+    "value": {
+     "light": "#2448a0"
+    },
+    "usage": "Charts and illustration fills."
+   },
+   {
+    "name": "navy-500",
+    "value": {
+     "light": "#2b53ad"
+    },
+    "usage": "Mid navy for charts and secondary data series."
+   },
+   {
+    "name": "navy-400",
+    "value": {
+     "light": "#4f76cc"
+    },
+    "usage": "Charts; decorative only, not text on light grounds."
+   },
+   {
+    "name": "navy-300",
+    "value": {
+     "light": "#86a4e0"
+    },
+    "usage": "Charts, illustration and the cover; decorative only."
+   },
+   {
+    "name": "navy-200",
+    "value": {
+     "light": "#bccdef"
+    },
+    "usage": "Light tint for chart areas and selected-row fills in light theme."
+   },
+   {
+    "name": "navy-100",
+    "value": {
+     "light": "#e3eaf8"
+    },
+    "usage": "Palest tint; same as primary-soft in light theme."
+   },
+   {
+    "name": "bg",
+    "value": {
+     "light": "#f5f7fa",
+     "dark": "#060b16"
+    },
+    "usage": "Page / screen background behind cards and lists."
+   },
+   {
+    "name": "surface",
+    "value": {
+     "light": "#ffffff",
+     "dark": "#0c1424"
+    },
+    "usage": "Cards, sheets, app bars, list groups, inputs."
+   },
+   {
+    "name": "surface-2",
+    "value": {
+     "light": "#ebeef3",
+     "dark": "#121c30"
+    },
+    "usage": "Sunken areas: segmented-control track, pressed list rows, code wells."
+   },
+   {
+    "name": "line",
+    "value": {
+     "light": "#d7dce5",
+     "dark": "#22304a"
+    },
+    "usage": "Hairline dividers between list rows and around cards. Decorative, not a control edge."
+   },
+   {
+    "name": "line-strong",
+    "value": {
+     "light": "#8590a3",
+     "dark": "#5d6e8e"
+    },
+    "usage": "Control borders (inputs, secondary buttons, unchecked toggles). Meets 3:1 on bg and surface in both themes."
+   },
+   {
+    "name": "ink",
+    "value": {
+     "light": "#0b1220",
+     "dark": "#e8edf6"
+    },
+    "usage": "Primary text and icons on bg, surface and surface-2."
+   },
+   {
+    "name": "ink-muted",
+    "value": {
+     "light": "#4a5468",
+     "dark": "#9aa6bc"
+    },
+    "usage": "Secondary text, captions, trailing values on bg, surface and surface-2 (4.5:1+ in both themes)."
+   },
+   {
+    "name": "primary",
+    "value": {
+     "light": "#12285a",
+     "dark": "#8db0f2"
+    },
+    "usage": "Primary actions, active tab, selected state, links on bg and surface. Navy in light; lifted to a light navy in dark so it still reads."
+   },
+   {
+    "name": "primary-hover",
+    "value": {
+     "light": "#1c3a7e",
+     "dark": "#a9c4f6"
+    },
+    "usage": "Pressed / hover state of primary fills."
+   },
+   {
+    "name": "on-primary",
+    "value": {
+     "light": "#ffffff",
+     "dark": "#07122a"
+    },
+    "usage": "Text and icons on a primary fill. Never hard-code white."
+   },
+   {
+    "name": "primary-soft",
+    "value": {
+     "light": "#e3eaf8",
+     "dark": "#15264a"
+    },
+    "usage": "Selected list row, active chip, tonal button fill."
+   },
+   {
+    "name": "on-primary-soft",
+    "value": {
+     "light": "#12285a",
+     "dark": "#bcd0f7"
+    },
+    "usage": "Text and icons on primary-soft."
+   },
+   {
+    "name": "signal",
+    "value": {
+     "light": "#006f8c",
+     "dark": "#3ccfe8"
+    },
+    "usage": "Live data and info: throughput lines, 'scanning', info notices. Text-safe on bg and surface."
+   },
+   {
+    "name": "signal-soft",
+    "value": {
+     "light": "#e0f3f7",
+     "dark": "#0b2a33"
+    },
+    "usage": "Info notice background; text on it is signal."
+   },
+   {
+    "name": "success",
+    "value": {
+     "light": "#0f7a4a",
+     "dark": "#3dd68c"
+    },
+    "usage": "Online / connected / healthy. Text-safe on bg, surface and success-soft."
+   },
+   {
+    "name": "success-soft",
+    "value": {
+     "light": "#e3f4eb",
+     "dark": "#0e2a1f"
+    },
+    "usage": "Background of success badges and notices."
+   },
+   {
+    "name": "warning",
+    "value": {
+     "light": "#9a5b00",
+     "dark": "#f2b13d"
+    },
+    "usage": "Degraded / weak signal / needs attention. Text-safe on bg, surface and warning-soft."
+   },
+   {
+    "name": "warning-soft",
+    "value": {
+     "light": "#fbf0dc",
+     "dark": "#2e220c"
+    },
+    "usage": "Background of warning badges and notices."
+   },
+   {
+    "name": "danger",
+    "value": {
+     "light": "#b4232f",
+     "dark": "#ff7a7a"
+    },
+    "usage": "Offline, errors, destructive actions. Text-safe on bg, surface and danger-soft."
+   },
+   {
+    "name": "danger-soft",
+    "value": {
+     "light": "#fbe5e6",
+     "dark": "#33141a"
+    },
+    "usage": "Background of danger badges, error notices and input error fill."
+   },
+   {
+    "name": "on-danger",
+    "value": {
+     "light": "#ffffff",
+     "dark": "#2a0a0e"
+    },
+    "usage": "Text on a danger fill (destructive button)."
+   },
+   {
+    "name": "focus",
+    "value": {
+     "light": "#2b53ad",
+     "dark": "#8db0f2"
+    },
+    "usage": "Keyboard / switch-access focus ring: 2px solid, 2px offset. 3:1+ on bg and surface."
+   },
+   {
+    "name": "scrim",
+    "value": {
+     "light": "rgba(5, 12, 26, 0.56)",
+     "dark": "rgba(0, 0, 0, 0.64)"
+    },
+    "usage": "Overlay behind bottom sheets and dialogs."
+   }
+  ]
+ },
+ "type": {
+  "fonts": [
+   {
+    "family": "Chakra Petch",
+    "file": "fonts/ChakraPetch-500.woff2",
+    "weight": "500",
+    "style": "normal"
+   },
+   {
+    "family": "Chakra Petch",
+    "file": "fonts/ChakraPetch-600.woff2",
+    "weight": "600",
+    "style": "normal"
+   },
+   {
+    "family": "IBM Plex Sans",
+    "file": "fonts/IBMPlexSans-Variable.woff2",
+    "weight": "100 700",
+    "style": "normal"
+   },
+   {
+    "family": "IBM Plex Mono",
+    "file": "fonts/IBMPlexMono-400.woff2",
+    "weight": "400",
+    "style": "normal"
+   },
+   {
+    "family": "IBM Plex Mono",
+    "file": "fonts/IBMPlexMono-500.woff2",
+    "weight": "500",
+    "style": "normal"
+   }
+  ],
+  "families": {
+   "display": "\"Chakra Petch\", \"IBM Plex Sans\", system-ui, sans-serif",
+   "sans": "\"IBM Plex Sans\", system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif",
+   "mono": "\"IBM Plex Mono\", ui-monospace, \"SF Mono\", Menlo, monospace"
+  },
+  "groups": [
+   {
+    "name": "Display",
+    "family": "display",
+    "styles": [
+     {
+      "name": "metric",
+      "fontSize": "48px",
+      "lineHeight": "48px",
+      "fontWeight": 500,
+      "letterSpacing": "-0.5px",
+      "sample": "942 Mb/s",
+      "usage": "One hero number per screen: throughput, device count."
+     },
+     {
+      "name": "display",
+      "fontSize": "32px",
+      "lineHeight": "36px",
+      "fontWeight": 600,
+      "letterSpacing": "-0.3px",
+      "sample": "Network",
+      "usage": "Large screen titles (collapsing app bar, onboarding)."
+     },
+     {
+      "name": "headline",
+      "fontSize": "24px",
+      "lineHeight": "28px",
+      "fontWeight": 600,
+      "letterSpacing": "-0.2px",
+      "sample": "Connected devices",
+      "usage": "Section headers on dashboards, sheet titles."
+     },
+     {
+      "name": "title",
+      "fontSize": "20px",
+      "lineHeight": "24px",
+      "fontWeight": 600,
+      "sample": "Raspberry Pi 5",
+      "usage": "App bar titles, card titles."
+     }
+    ]
+   },
+   {
+    "name": "Text",
+    "family": "sans",
+    "styles": [
+     {
+      "name": "title-sm",
+      "fontSize": "17px",
+      "lineHeight": "22px",
+      "fontWeight": 600,
+      "sample": "Wi-Fi",
+      "usage": "List item primary text when emphasised, dialog titles."
+     },
+     {
+      "name": "body-lg",
+      "fontSize": "17px",
+      "lineHeight": "24px",
+      "fontWeight": 400,
+      "sample": "Your hotspot is broadcasting on channel 36.",
+      "usage": "Primary list text, longer reading."
+     },
+     {
+      "name": "body",
+      "fontSize": "15px",
+      "lineHeight": "22px",
+      "fontWeight": 400,
+      "sample": "Last seen 2 minutes ago",
+      "usage": "Default UI text, input values, descriptions."
+     },
+     {
+      "name": "body-sm",
+      "fontSize": "13px",
+      "lineHeight": "18px",
+      "fontWeight": 400,
+      "sample": "Signal −52 dBm · 5 GHz",
+      "usage": "Secondary lines, helper text."
+     },
+     {
+      "name": "label",
+      "fontSize": "14px",
+      "lineHeight": "16px",
+      "fontWeight": 600,
+      "letterSpacing": "0.2px",
+      "sample": "Connect",
+      "usage": "Buttons, tabs, segmented controls."
+     },
+     {
+      "name": "overline",
+      "fontSize": "11px",
+      "lineHeight": "14px",
+      "fontWeight": 600,
+      "letterSpacing": "1.2px",
+      "sample": "INTERFACES",
+      "usage": "Section labels above list groups. Always uppercase (text-transform: uppercase)."
+     }
+    ]
+   },
+   {
+    "name": "Data",
+    "family": "mono",
+    "styles": [
+     {
+      "name": "data",
+      "fontSize": "15px",
+      "lineHeight": "20px",
+      "fontWeight": 500,
+      "sample": "192.168.1.42",
+      "usage": "IPs, MAC addresses, SSIDs being edited, ports. Tabular by nature."
+     },
+     {
+      "name": "data-sm",
+      "fontSize": "12px",
+      "lineHeight": "16px",
+      "fontWeight": 400,
+      "sample": "dc:a6:32:0f:9e:11",
+      "usage": "Secondary technical values in list rows and logs."
+     }
+    ]
+   }
+  ]
+ },
+ "spacing": {
+  "tokens": [
+   {
+    "name": "space-1",
+    "value": "4px",
+    "usage": "Icon-to-label gap inside chips and badges."
+   },
+   {
+    "name": "space-2",
+    "value": "8px",
+    "usage": "Gap between icon and text; tight stacks."
+   },
+   {
+    "name": "space-3",
+    "value": "12px",
+    "usage": "Vertical padding of list rows; gap between buttons."
+   },
+   {
+    "name": "space-4",
+    "value": "16px",
+    "usage": "Screen side margins, card padding. The default."
+   },
+   {
+    "name": "space-5",
+    "value": "20px",
+    "usage": "Padding of large cards and sheets."
+   },
+   {
+    "name": "space-6",
+    "value": "24px",
+    "usage": "Gap between sections on a screen."
+   },
+   {
+    "name": "space-8",
+    "value": "32px",
+    "usage": "Space above a new screen section header."
+   },
+   {
+    "name": "space-10",
+    "value": "40px",
+    "usage": "Empty-state padding."
+   },
+   {
+    "name": "space-12",
+    "value": "48px",
+    "usage": "Top padding of onboarding / hero blocks."
+   },
+   {
+    "name": "space-16",
+    "value": "64px",
+    "usage": "Largest vertical breaks."
+   }
+  ]
+ },
+ "radius": {
+  "tokens": [
+   {
+    "name": "radius-none",
+    "value": "0",
+    "usage": "App bars, tab bars, full-bleed list groups, segmented control segments. The default for structure."
+   },
+   {
+    "name": "radius-xs",
+    "value": "2px",
+    "usage": "Buttons, inputs, cards, chips, toggles. The default for anything you touch."
+   },
+   {
+    "name": "radius-sm",
+    "value": "4px",
+    "usage": "Bottom sheets and dialogs (top corners only for sheets). The largest radius in the system."
+   },
+   {
+    "name": "radius-round",
+    "value": "50%",
+    "usage": "Status dots and avatars only. Never on buttons or cards."
+   }
+  ]
+ },
+ "shadow": {
+  "note": "Keel is flat first: separate with 1px lines, lift only what floats.",
+  "tokens": [
+   {
+    "name": "shadow-none",
+    "value": {
+     "light": "none",
+     "dark": "none"
+    },
+    "usage": "Default. Cards sit flat with a 1px line border."
+   },
+   {
+    "name": "shadow-sm",
+    "value": {
+     "light": "0 1px 2px rgba(11, 18, 32, 0.08)",
+     "dark": "0 1px 2px rgba(0, 0, 0, 0.5)"
+    },
+    "usage": "Sticky app bar once content scrolls under it."
+   },
+   {
+    "name": "shadow-md",
+    "value": {
+     "light": "0 4px 12px rgba(11, 18, 32, 0.10), 0 1px 2px rgba(11, 18, 32, 0.08)",
+     "dark": "0 4px 12px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(141, 176, 242, 0.08)"
+    },
+    "usage": "Menus, snackbars, floating action button."
+   },
+   {
+    "name": "shadow-lg",
+    "value": {
+     "light": "0 16px 40px rgba(11, 18, 32, 0.20)",
+     "dark": "0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(141, 176, 242, 0.10)"
+    },
+    "usage": "Bottom sheets and dialogs."
+   },
+   {
+    "name": "shadow-hard",
+    "value": {
+     "light": "4px 4px 0 #12285a",
+     "dark": "4px 4px 0 #2b53ad"
+    },
+    "usage": "Signature offset shadow: one selected / featured card per screen. Hard edge, no blur."
+   }
+  ]
+ },
+ "sizing": {
+  "note": "Fixed component dimensions for a 360–430pt wide phone.",
+  "tokens": [
+   {
+    "name": "control-sm",
+    "value": "32px",
+    "usage": "Compact buttons, chips, small segmented controls."
+   },
+   {
+    "name": "control-md",
+    "value": "44px",
+    "usage": "Default button and input height (meets 44pt touch target)."
+   },
+   {
+    "name": "control-lg",
+    "value": "52px",
+    "usage": "Primary full-width call to action at the bottom of a screen."
+   },
+   {
+    "name": "app-bar",
+    "value": "56px",
+    "usage": "Top app bar height (below the status bar)."
+   },
+   {
+    "name": "tab-bar",
+    "value": "64px",
+    "usage": "Bottom tab bar height (above the home indicator)."
+   },
+   {
+    "name": "list-row",
+    "value": "56px",
+    "usage": "Minimum single-line list row; two-line rows are 72px."
+   },
+   {
+    "name": "icon-md",
+    "value": "24px",
+    "usage": "Default icon size (Material Symbols Sharp, opsz 24)."
+   },
+   {
+    "name": "icon-sm",
+    "value": "20px",
+    "usage": "Icons inside buttons and chips."
+   }
+  ]
+ },
+ "borderWidth": {
+  "tokens": [
+   {
+    "name": "border-hairline",
+    "value": "1px",
+    "usage": "Dividers, card borders, inputs at rest."
+   },
+   {
+    "name": "border-strong",
+    "value": "2px",
+    "usage": "Focused input, selected card, focus ring, active tab indicator."
+   }
+  ]
+ }
+}

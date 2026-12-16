@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<link rel="stylesheet" href="../../tokens/keel-tokens.css">
+<link rel="stylesheet" href="../../components/keel-components.css"><meta charset="utf-8"><title>TextField — preview</title></head>
+<body>
+<div class="kl-stage" style="align-items:flex-start;gap:24px">
+  <label class="kl-field"><span class="kl-field-label">Network name (SSID)</span>
+    <span class="kl-input"><input value="pi-hotspot" aria-label="SSID"></span>
+    <span class="kl-help">Visible to nearby devices.</span></label>
+  <label class="kl-field"><span class="kl-field-label">Static IP</span>
+    <span class="kl-input mono is-focus"><input value="192.168.4.1" aria-label="Static IP"></span>
+    <span class="kl-help">Focused: 2px primary edge.</span></label>
+  <label class="kl-field"><span class="kl-field-label">Password</span>
+    <span class="kl-input is-error"><span class="kl-i sm">lock</span><input type="password" value="short" aria-label="Password"><span class="kl-i sm">visibility</span></span>
+    <span class="kl-help is-error"><span class="kl-i sm">error</span>Use at least 8 characters.</span></label>
+  <label class="kl-field"><span class="kl-field-label">Search devices</span>
+    <span class="kl-input"><span class="kl-i sm">search</span><input placeholder="Name, IP or MAC" aria-label="Search"></span></label>
+  <label class="kl-field"><span class="kl-field-label">Gateway</span>
+    <span class="kl-input mono is-disabled"><input value="192.168.1.1" disabled aria-label="Gateway"></span>
+    <span class="kl-help">Set by DHCP.</span></label>
+</div>
+</body>
+</html>

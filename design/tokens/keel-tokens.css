@@ -1,0 +1,154 @@
+/* Keel design tokens — CSS custom properties.
+   Light is the default; set data-theme="dark" on <html> (or any container) for dark.
+   Pair with: @media (prefers-color-scheme: dark) { :root:not([data-theme]) { ... } } if you want OS-driven theming. */
+
+:root, [data-theme="light"] {
+  --navy-950: #050c1a;
+  --navy-900: #0a1630;
+  --navy-800: #12285a;
+  --navy-700: #1c3a7e;
+  --navy-600: #2448a0;
+  --navy-500: #2b53ad;
+  --navy-400: #4f76cc;
+  --navy-300: #86a4e0;
+  --navy-200: #bccdef;
+  --navy-100: #e3eaf8;
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --surface-2: #ebeef3;
+  --line: #d7dce5;
+  --line-strong: #8590a3;
+  --ink: #0b1220;
+  --ink-muted: #4a5468;
+  --primary: #12285a;
+  --primary-hover: #1c3a7e;
+  --on-primary: #ffffff;
+  --primary-soft: #e3eaf8;
+  --on-primary-soft: #12285a;
+  --signal: #006f8c;
+  --signal-soft: #e0f3f7;
+  --success: #0f7a4a;
+  --success-soft: #e3f4eb;
+  --warning: #9a5b00;
+  --warning-soft: #fbf0dc;
+  --danger: #b4232f;
+  --danger-soft: #fbe5e6;
+  --on-danger: #ffffff;
+  --focus: #2b53ad;
+  --scrim: rgba(5, 12, 26, 0.56);
+  --shadow-none: none;
+  --shadow-sm: 0 1px 2px rgba(11, 18, 32, 0.08);
+  --shadow-md: 0 4px 12px rgba(11, 18, 32, 0.10), 0 1px 2px rgba(11, 18, 32, 0.08);
+  --shadow-lg: 0 16px 40px rgba(11, 18, 32, 0.20);
+  --shadow-hard: 4px 4px 0 #12285a;
+}
+
+[data-theme="dark"] {
+  --bg: #060b16;
+  --surface: #0c1424;
+  --surface-2: #121c30;
+  --line: #22304a;
+  --line-strong: #5d6e8e;
+  --ink: #e8edf6;
+  --ink-muted: #9aa6bc;
+  --primary: #8db0f2;
+  --primary-hover: #a9c4f6;
+  --on-primary: #07122a;
+  --primary-soft: #15264a;
+  --on-primary-soft: #bcd0f7;
+  --signal: #3ccfe8;
+  --signal-soft: #0b2a33;
+  --success: #3dd68c;
+  --success-soft: #0e2a1f;
+  --warning: #f2b13d;
+  --warning-soft: #2e220c;
+  --danger: #ff7a7a;
+  --danger-soft: #33141a;
+  --on-danger: #2a0a0e;
+  --focus: #8db0f2;
+  --scrim: rgba(0, 0, 0, 0.64);
+  --shadow-none: none;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(141, 176, 242, 0.08);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(141, 176, 242, 0.10);
+  --shadow-hard: 4px 4px 0 #2b53ad;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --bg: #060b16;
+    --surface: #0c1424;
+    --surface-2: #121c30;
+    --line: #22304a;
+    --line-strong: #5d6e8e;
+    --ink: #e8edf6;
+    --ink-muted: #9aa6bc;
+    --primary: #8db0f2;
+    --primary-hover: #a9c4f6;
+    --on-primary: #07122a;
+    --primary-soft: #15264a;
+    --on-primary-soft: #bcd0f7;
+    --signal: #3ccfe8;
+    --signal-soft: #0b2a33;
+    --success: #3dd68c;
+    --success-soft: #0e2a1f;
+    --warning: #f2b13d;
+    --warning-soft: #2e220c;
+    --danger: #ff7a7a;
+    --danger-soft: #33141a;
+    --on-danger: #2a0a0e;
+    --focus: #8db0f2;
+    --scrim: rgba(0, 0, 0, 0.64);
+    --shadow-none: none;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(141, 176, 242, 0.08);
+    --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(141, 176, 242, 0.10);
+    --shadow-hard: 4px 4px 0 #2b53ad;
+  }
+}
+
+:root {
+  --font-display: "Chakra Petch", "IBM Plex Sans", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --radius-none: 0;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-round: 50%;
+  --control-sm: 32px;
+  --control-md: 44px;
+  --control-lg: 52px;
+  --app-bar: 56px;
+  --tab-bar: 64px;
+  --list-row: 56px;
+  --icon-md: 24px;
+  --icon-sm: 20px;
+  --border-hairline: 1px;
+  --border-strong: 2px;
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --ease-sharp: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.metric { font-family: var(--font-display); font-size: 48px; line-height: 48px; font-weight: 500; letter-spacing: -0.5px; font-variant-numeric: tabular-nums; }
+.display { font-family: var(--font-display); font-size: 32px; line-height: 36px; font-weight: 600; letter-spacing: -0.3px; font-variant-numeric: tabular-nums; }
+.headline { font-family: var(--font-display); font-size: 24px; line-height: 28px; font-weight: 600; letter-spacing: -0.2px; font-variant-numeric: tabular-nums; }
+.title { font-family: var(--font-display); font-size: 20px; line-height: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.title-sm { font-family: var(--font-sans); font-size: 17px; line-height: 22px; font-weight: 600; }
+.body-lg { font-family: var(--font-sans); font-size: 17px; line-height: 24px; font-weight: 400; }
+.body { font-family: var(--font-sans); font-size: 15px; line-height: 22px; font-weight: 400; }
+.body-sm { font-family: var(--font-sans); font-size: 13px; line-height: 18px; font-weight: 400; }
+.label { font-family: var(--font-sans); font-size: 14px; line-height: 16px; font-weight: 600; letter-spacing: 0.2px; }
+.overline { font-family: var(--font-sans); font-size: 11px; line-height: 14px; font-weight: 600; letter-spacing: 1.2px; text-transform: uppercase; }
+.data { font-family: var(--font-mono); font-size: 15px; line-height: 20px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.data-sm { font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-weight: 400; font-variant-numeric: tabular-nums; }

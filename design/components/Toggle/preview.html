@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="stylesheet" href="../../fonts/fonts.css">
+<link rel="stylesheet" href="../../tokens/keel-tokens.css">
+<link rel="stylesheet" href="../../components/keel-components.css"><meta charset="utf-8"><title>Toggle — preview</title></head>
+<body>
+<div class="kl-stack" style="padding:16px">
+  <div class="kl-stage" style="padding:0;gap:20px">
+    <button class="kl-switch" role="switch" aria-checked="true" aria-label="On"></button>
+    <button class="kl-switch" role="switch" aria-checked="false" aria-label="Off"></button>
+    <button class="kl-switch" role="switch" aria-checked="true" disabled aria-label="Disabled on"></button>
+    <span class="kl-check is-on"><span class="kl-i">check</span></span>
+    <span class="kl-check"></span>
+    <span class="kl-status"><span class="kl-check is-on"><span class="kl-i">check</span></span>Auto-reconnect</span>
+  </div>
+  <div class="kl-seg" role="group" aria-label="Band"><button aria-pressed="false">2.4 GHz</button><button aria-pressed="true">5 GHz</button><button aria-pressed="false">Auto</button></div>
+  <div class="kl-seg is-block" style="max-width:360px" role="group" aria-label="Filter"><button aria-pressed="true">All</button><button aria-pressed="false">Online</button><button aria-pressed="false">Offline</button></div>
+</div>
+<script>
+  document.querySelectorAll('.kl-switch:not([disabled])').forEach(function (s) { s.addEventListener('click', function () { s.setAttribute('aria-checked', s.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); }); });
+  document.querySelectorAll('.kl-seg').forEach(function (g) { g.addEventListener('click', function (e) { var b = e.target.closest('button'); if (!b) return; g.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); }); }); });
+</script>
+</body>
+</html>
