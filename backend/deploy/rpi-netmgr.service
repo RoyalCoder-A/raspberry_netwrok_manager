@@ -1,0 +1,67 @@
+# systemd unit for the Raspberry Pi Network Manager backend.
+#
+# Install:
+#   sudo install -m 0755 target/release/rpi-netmgr-server /usr/local/bin/
+#   sudo install -m 0644 deploy/rpi-netmgr.service /etc/systemd/system/
+#   sudo install -m 0600 -o root -g root /dev/null /etc/rpi-netmgr.env   # then edit it
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rpi-netmgr
+#
+# Secrets (BLE_PIN) live only in /etc/rpi-netmgr.env. Never put them in this file.
+
+[Unit]
+Description=Raspberry Pi Network Manager backend (HTTP API + BLE IP discovery)
+After=bluetooth.service network-online.target
+Wants=network-online.target
+# Wants=, not Requires=: with Requires=, stopping or restarting bluetooth would
+# also stop this unit (and Restart=on-failure would not bring it back), taking
+# the HTTP API down. The in-process BLE task retries every 30 s instead.
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+# Runs as root: the default BlueZ D-Bus policy lets root register GATT
+# applications, advertisements and pairing agents. See README for a
+# non-root alternative.
+EnvironmentFile=/etc/rpi-netmgr.env
+ExecStart=/usr/local/bin/rpi-netmgr-server
+Restart=on-failure
+RestartSec=5
+
+# --- Hardening ---------------------------------------------------------------
+# Everything below leaves the system D-Bus socket (/run/dbus/system_bus_socket)
+# and the network reachable, which is all the server needs.
+NoNewPrivileges=yes
+# "full" makes /usr, /boot, /efi and /etc read-only. "strict" is avoided so
+# /run (D-Bus socket) is untouched.
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+# Root uid is still needed for the BlueZ D-Bus policy, but no capabilities are:
+# all Bluetooth/HCI access is done by bluetoothd on our behalf over D-Bus.
+# WIDEN THESE (e.g. CapabilityBoundingSet=CAP_NET_ADMIN and the matching
+# AmbientCapabilities=) when privileged network tooling is added to the server.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# No /dev access needed: D-Bus is a socket under /run, and bluetoothd owns HCI.
+PrivateDevices=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# AF_UNIX: D-Bus to bluetoothd. AF_INET/AF_INET6: HTTP API.
+# AF_NETLINK: interface/IP enumeration (getifaddrs).
+# AF_BLUETOOTH: kept for BlueZ socket APIs; GATT itself goes over D-Bus.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_BLUETOOTH
+# PrivateNetwork/PrivateUsers/IPAddressDeny are intentionally NOT set: they
+# would hide the real interfaces (wrong IP reported) or break D-Bus.
+
+[Install]
+WantedBy=multi-user.target
