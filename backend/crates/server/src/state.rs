@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use rpi_netmgr_core::{token::ApiToken, vpn::VpnService, wifi::WifiService};
+use rpi_netmgr_core::{
+    hotspot::HotspotService, token::ApiToken, vpn::VpnService, wifi::WifiService,
+};
 
 /// Shared application state, cloned into every handler.
 ///
@@ -11,6 +13,8 @@ pub struct AppState {
     pub wifi: Arc<WifiService>,
     /// OpenVPN config management (per-config operations live inside).
     pub vpn: Arc<VpnService>,
+    /// Hotspot management (shares `wifi`'s per-interface exclusion).
+    pub hotspot: Arc<HotspotService>,
     /// The API bearer token. `Debug` is redacted.
     pub token: Arc<ApiToken>,
     /// The HTTP listen address; its port is reported by `GET /network`.

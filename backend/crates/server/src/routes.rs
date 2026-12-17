@@ -1,4 +1,4 @@
-use std::{fmt, net::Ipv4Addr, time::Duration};
+use std::{fmt, net::Ipv4Addr, str::FromStr, time::Duration};
 
 use axum::{
     Json, Router,
@@ -6,11 +6,12 @@ use axum::{
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use rpi_netmgr_core::{
     ServiceInfo,
     discovery::current_net_info,
+    hotspot::{Client, Hotspot, HotspotList, HotspotRequest, MacAddr},
     vpn::{self, CreateVpn, Created, UpdateVpn, VpnConfig, VpnList},
     wifi::{ConnectRequest, InterfaceStatus, Operation, WifiNetwork},
 };
@@ -50,6 +51,21 @@ fn api_v1(state: AppState) -> Router<AppState> {
         .route("/vpn/{id}", patch(vpn_update).delete(vpn_delete))
         .route("/vpn/{id}/connect", post(vpn_connect))
         .route("/vpn/{id}/disconnect", post(vpn_disconnect))
+        .route("/hotspot", get(hotspot_list))
+        .route(
+            "/hotspot/{iface}",
+            put(hotspot_configure)
+                .delete(hotspot_delete)
+                .layer(DefaultBodyLimit::max(HOTSPOT_BODY_LIMIT)),
+        )
+        .route("/hotspot/{iface}/enable", post(hotspot_enable))
+        .route("/hotspot/{iface}/disable", post(hotspot_disable))
+        .route("/hotspot/{iface}/clients", get(hotspot_clients))
+        .route("/hotspot/{iface}/clients/{mac}/block", post(hotspot_block))
+        .route(
+            "/hotspot/{iface}/clients/{mac}/unblock",
+            post(hotspot_unblock),
+        )
         // `route_layer`: unknown paths stay 404 instead of turning into 401.
         .route_layer(middleware::from_fn_with_state(state, require_bearer));
     Router::new().route("/health", get(health)).merge(protected)
@@ -73,12 +89,17 @@ async fn network(State(state): State<AppState>) -> Result<Json<NetworkResponse>,
     let interfaces = state.wifi.interfaces().await?;
     let bind_addr = state.bind_addr;
     let iface = state.ble_iface.clone();
+    // Hotspot interfaces carry the hotspot gateway, not a reachable address.
+    let exclude = state.wifi.hotspot_ifaces();
     // Interface enumeration and the hostname file read are blocking I/O.
     let (hostname, info) = tokio::task::spawn_blocking(move || {
         let hostname = read_hostname()
             .map(|h| h.trim().to_owned())
             .filter(|h| !h.is_empty());
-        (hostname, current_net_info(bind_addr, iface.as_deref()))
+        (
+            hostname,
+            current_net_info(bind_addr, iface.as_deref(), &exclude),
+        )
     })
     .await
     .map_err(|e| rpi_netmgr_core::Error::Command(format!("network info task failed: {e}")))?;
@@ -270,6 +291,123 @@ async fn vpn_delete(
     let id = vpn_id(&id)?;
     state.vpn.delete(id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Hotspot
+//
+// Over HTTP only. `PUT` bodies hold the hotspot password: they are never
+// logged (`HotspotRequest`'s `Debug` redacts it) and serde's message is never
+// echoed. Responses carry the password only in `Hotspot.password`, for the
+// authenticated owner. Core's mutations do a few small `fsync`ed file writes
+// inline (as documented on `HotspotService`).
+// ---------------------------------------------------------------------------
+
+/// Body limit of `PUT /hotspot/{iface}` (SSID ≤ 32 bytes, password ≤ 64
+/// chars, band, hidden, JSON escaping).
+const HOTSPOT_BODY_LIMIT: usize = 4 * 1024;
+
+/// Generic hint for malformed hotspot request bodies (never serde's message).
+const HOTSPOT_BODY_SHAPE: &str = "body must be JSON: {\"ssid\": string, \"password\": string, \"band\": \"2.4\" | \"5\", \"hidden\": bool}";
+
+/// `{"hotspot": Hotspot}` (PUT, enable, disable).
+#[derive(Debug, Serialize)]
+struct HotspotResponse {
+    hotspot: Hotspot,
+}
+
+/// `{"clients": [Client]}` (clients, block, unblock).
+#[derive(Debug, Serialize)]
+struct ClientsResponse {
+    clients: Vec<Client>,
+}
+
+/// Parses the `{mac}` path segment; 400 with a fixed message otherwise.
+fn mac_param(raw: &str) -> Result<MacAddr, ApiError> {
+    Ok(MacAddr::from_str(raw)?)
+}
+
+/// `GET /hotspot`: every configured hotspot with its live state, plus
+/// whether nftables is installed.
+async fn hotspot_list(State(state): State<AppState>) -> Result<Json<HotspotList>, ApiError> {
+    Ok(Json(state.hotspot.list().await?))
+}
+
+/// `PUT /hotspot/{iface}`: creates or replaces the settings. 200
+/// `{"hotspot"}`. An enabled hotspot is re-applied and re-activated.
+async fn hotspot_configure(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+    body: Result<Json<HotspotRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, HOTSPOT_BODY_SHAPE)),
+    };
+    let settings = body.into_settings()?;
+    let hotspot = state.hotspot.configure(&iface, settings).await?;
+    Ok(Json(HotspotResponse { hotspot }).into_response())
+}
+
+/// `POST /hotspot/{iface}/enable`: firewall first, then starts the access
+/// point. 202 `{"hotspot"}` (usually `starting`). Takes no body.
+async fn hotspot_enable(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+) -> Result<Response, ApiError> {
+    let hotspot = state.hotspot.enable(&iface).await?;
+    Ok((StatusCode::ACCEPTED, Json(HotspotResponse { hotspot })).into_response())
+}
+
+/// `POST /hotspot/{iface}/disable`: stops the access point, then relaxes
+/// the firewall. 200 `{"hotspot"}`. Idempotent. Takes no body.
+async fn hotspot_disable(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+) -> Result<Json<HotspotResponse>, ApiError> {
+    let hotspot = state.hotspot.disable(&iface).await?;
+    Ok(Json(HotspotResponse { hotspot }))
+}
+
+/// `DELETE /hotspot/{iface}`: disables, then deletes the profile and the
+/// config. 204.
+async fn hotspot_delete(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.hotspot.delete(&iface).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /hotspot/{iface}/clients`: `{"clients"}`.
+async fn hotspot_clients(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+) -> Result<Json<ClientsResponse>, ApiError> {
+    let clients = state.hotspot.clients(&iface).await?;
+    Ok(Json(ClientsResponse { clients }))
+}
+
+/// `POST /hotspot/{iface}/clients/{mac}/block`: `{"clients"}`. Takes no
+/// body.
+async fn hotspot_block(
+    State(state): State<AppState>,
+    Path((iface, mac)): Path<(String, String)>,
+) -> Result<Json<ClientsResponse>, ApiError> {
+    let mac = mac_param(&mac)?;
+    let clients = state.hotspot.block(&iface, mac).await?;
+    Ok(Json(ClientsResponse { clients }))
+}
+
+/// `POST /hotspot/{iface}/clients/{mac}/unblock`: `{"clients"}`. Takes no
+/// body.
+async fn hotspot_unblock(
+    State(state): State<AppState>,
+    Path((iface, mac)): Path<(String, String)>,
+) -> Result<Json<ClientsResponse>, ApiError> {
+    let mac = mac_param(&mac)?;
+    let clients = state.hotspot.unblock(&iface, mac).await?;
+    Ok(Json(ClientsResponse { clients }))
 }
 
 /// Generic hint for malformed `POST /wifi/{iface}/connect` bodies.

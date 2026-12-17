@@ -7,6 +7,7 @@ pub mod device_name;
 pub mod discovery;
 pub mod free;
 mod fsutil;
+pub mod hotspot;
 pub mod pin;
 pub mod token;
 pub mod vpn;

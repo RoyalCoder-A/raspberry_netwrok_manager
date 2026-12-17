@@ -33,13 +33,26 @@ String connectErrorText(WifiConnectError? error) => switch (error) {
   WifiConnectError.failed || null => "Couldn't connect.",
 };
 
-/// Short user-facing text for a failed request.
+/// Whether [e] is the server's `hotspot is on` conflict (HTTP carries the
+/// message; BLE only the `conflict` code).
+bool isHotspotOnConflict(WifiTransportException e) =>
+    e.message.toLowerCase().contains('hotspot is on');
+
+/// Short user-facing text for a failed scan or connect (or anything but a
+/// free, see `freeErrorText`).
+///
+/// A conflict outside free can only be the hotspot rule (the "no other
+/// connected interface" rule applies to free only), so it reads as such
+/// even over BLE, where the Pi sends just the `conflict` code.
 String transportErrorText(WifiTransportException e, String iface) =>
     switch (e.kind) {
       WifiTransportErrorKind.busy =>
-        '$iface is already switching networks. Wait for it to finish, then '
-            'try again.',
-      WifiTransportErrorKind.conflict => 'Connect another interface first.',
+        isHotspotOnConflict(e)
+            ? 'Turn off the hotspot on $iface first.'
+            : '$iface is already switching networks. Wait for it to finish, '
+                  'then try again.',
+      WifiTransportErrorKind.conflict =>
+        'Turn off the hotspot on $iface first.',
       WifiTransportErrorKind.unreachable => "Can't reach the Pi. Try again.",
       WifiTransportErrorKind.notFound => '$iface was not found on the Pi.',
       WifiTransportErrorKind.invalid =>

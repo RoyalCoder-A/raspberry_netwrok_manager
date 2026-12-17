@@ -356,15 +356,23 @@ pub trait WifiBackend: Send + Sync {
 /// the safety rule fails. Clients match on this exact phrase.
 pub const NO_OTHER_CONNECTED: &str = "no other connected interface";
 
-/// Per-interface bookkeeping. One mutex guards both maps, so "is a connect
-/// running?" and "is a free/unfree/reconcile step running?" are decided
-/// atomically.
+/// Message of the [`Error::Conflict`] returned by [`WifiService::free`],
+/// [`WifiService::unfree`] and [`WifiService::start_connect`] while a hotspot
+/// is enabled on the interface (see [`crate::hotspot`]).
+pub const HOTSPOT_ON: &str = "hotspot is on";
+
+/// Per-interface bookkeeping. One mutex guards all sets, so "is a connect
+/// running?", "is a free/unfree/reconcile/hotspot step running?" and "is a
+/// hotspot enabled?" are decided atomically.
 #[derive(Debug, Default)]
 struct OpTable {
     /// Latest connect operation per interface.
     latest: HashMap<String, Operation>,
-    /// Interfaces with a free/unfree/reconcile step in flight.
+    /// Interfaces with a free/unfree/reconcile/hotspot step in flight.
     exclusive: HashSet<String>,
+    /// Interfaces with an enabled hotspot (maintained by
+    /// [`crate::hotspot::HotspotService`]).
+    hotspot: HashSet<String>,
 }
 
 impl OpTable {
@@ -501,8 +509,10 @@ impl WifiService {
     /// Errors: [`Error::InvalidInput`] for a malformed name,
     /// [`Error::NotFound`] if `iface` isn't a Wi-Fi interface,
     /// [`Error::Busy`] if `iface` already has a `Connecting` operation or a
-    /// free/unfree/reconcile step in flight. Unfreeing can add
-    /// [`Error::Command`] (store write failed) and backend errors.
+    /// free/unfree/reconcile/hotspot step in flight,
+    /// `Error::Conflict(`[`HOTSPOT_ON`]`)` if a hotspot is enabled on it.
+    /// Unfreeing can add [`Error::Command`] (store write failed) and backend
+    /// errors.
     pub async fn start_connect(&self, iface: &str, req: ConnectRequest) -> Result<StartedConnect> {
         self.ensure_wifi_iface(iface).await?;
 
@@ -518,6 +528,9 @@ impl WifiService {
                 return Err(Error::Busy(format!(
                     "another operation is already running on {iface}"
                 )));
+            }
+            if ops.hotspot.contains(iface) {
+                return Err(Error::Conflict(HOTSPOT_ON.into()));
             }
             ops.latest.insert(iface.to_owned(), operation.clone())
         };
@@ -560,9 +573,11 @@ impl WifiService {
     /// Checks, in this order:
     /// 1. name is valid, else [`Error::InvalidInput`];
     /// 2. `iface` is a Wi-Fi interface, else [`Error::NotFound`];
-    /// 3. no connect (or other free/unfree/reconcile step) is running on
-    ///    it, else [`Error::Busy`];
-    /// 4. safety rule: another, non-free Wi-Fi/Ethernet interface is
+    /// 3. no connect (or other free/unfree/reconcile/hotspot step) is
+    ///    running on it, else [`Error::Busy`];
+    /// 4. no hotspot is enabled on it, else
+    ///    `Error::Conflict(`[`HOTSPOT_ON`]`)`;
+    /// 5. safety rule: another, non-free Wi-Fi/Ethernet interface is
     ///    `connected` with an RFC1918 IPv4, else
     ///    `Error::Conflict(`[`NO_OTHER_CONNECTED`]`)`.
     ///
@@ -573,6 +588,7 @@ impl WifiService {
     pub async fn free(&self, iface: &str) -> Result<InterfaceStatus> {
         let interfaces = self.ensure_wifi_iface(iface).await?;
         let _held = self.hold(iface, true)?;
+        self.ensure_no_hotspot(iface)?;
 
         self.insert_if_safe(iface, &interfaces)?;
         self.backend.set_autoconnect(iface, false).await?;
@@ -587,13 +603,15 @@ impl WifiService {
     /// status (`free: false`). Idempotent; works without a [`FreeStore`].
     ///
     /// Errors: [`Error::InvalidInput`], [`Error::NotFound`] (not Wi-Fi),
-    /// [`Error::Busy`] if a free/unfree/reconcile step is running on it,
+    /// [`Error::Busy`] if a free/unfree/reconcile/hotspot step is running on
+    /// it, `Error::Conflict(`[`HOTSPOT_ON`]`)` if a hotspot is enabled on it,
     /// [`Error::Command`] if the store can't be written, backend errors.
     pub async fn unfree(&self, iface: &str) -> Result<InterfaceStatus> {
         let interfaces = self.ensure_wifi_iface(iface).await?;
         // A running connect has already unfreed the interface, so only
         // other free/unfree/reconcile steps conflict.
         let _held = self.hold(iface, false)?;
+        self.ensure_no_hotspot(iface)?;
         self.unfree_step(iface).await?;
         self.fresh_status(iface, interfaces).await
     }
@@ -619,8 +637,9 @@ impl WifiService {
     /// Re-applies the free set: for every stored interface that is present
     /// as Wi-Fi, turns autoconnect off and disconnects it if it is
     /// `connected`/`connecting`. Absent interfaces stay in the store.
-    /// Interfaces that are busy (connect or free/unfree running) are skipped
-    /// this round. Safe to run repeatedly and concurrently with requests.
+    /// Interfaces that are busy (connect, free/unfree or a hotspot step
+    /// running) or have a hotspot enabled are skipped. Safe to run
+    /// repeatedly and concurrently with requests.
     ///
     /// Every interface is attempted; the first error is returned. Without a
     /// [`FreeStore`] (or with an empty one) this does nothing and returns
@@ -639,8 +658,10 @@ impl WifiService {
             let Ok(_held) = self.hold(&iface.name, true) else {
                 continue;
             };
-            // It may have been unfreed since `names` was read.
-            if !self.is_free(&iface.name) {
+            // It may have been unfreed since `names` was read. An enabled
+            // hotspot owns the interface: neither disconnect it nor touch
+            // its autoconnect.
+            if !self.is_free(&iface.name) || self.is_hotspot_on(&iface.name) {
                 continue;
             }
             let result = async {
@@ -661,9 +682,51 @@ impl WifiService {
         first_err.map_or(Ok(()), Err)
     }
 
+    /// Whether a hotspot is enabled on `iface` (see
+    /// [`crate::hotspot::HotspotService`]). While it is, [`Self::free`],
+    /// [`Self::unfree`] and [`Self::start_connect`] fail with
+    /// `Error::Conflict(`[`HOTSPOT_ON`]`)` and [`Self::reconcile_free`]
+    /// leaves the interface alone.
+    pub fn is_hotspot_on(&self, iface: &str) -> bool {
+        lock(&self.operations).hotspot.contains(iface)
+    }
+
+    /// Names of the interfaces with a hotspot enabled, sorted. IP discovery
+    /// skips them (their address is the hotspot gateway).
+    pub fn hotspot_ifaces(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.operations).hotspot.iter().cloned().collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Marks (`on`) or unmarks the hotspot on `iface`. Called by the hotspot
+    /// service while it holds `iface` (see [`Self::hold`]).
+    pub(crate) fn set_hotspot_on(&self, iface: &str, on: bool) {
+        let mut ops = lock(&self.operations);
+        if on {
+            ops.hotspot.insert(iface.to_owned());
+        } else {
+            ops.hotspot.remove(iface);
+        }
+    }
+
+    /// `Error::Conflict(`[`HOTSPOT_ON`]`)` if a hotspot is enabled on `iface`.
+    fn ensure_no_hotspot(&self, iface: &str) -> Result<()> {
+        if self.is_hotspot_on(iface) {
+            Err(Error::Conflict(HOTSPOT_ON.into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// All interfaces as reported by the backend (no status decoration).
+    pub(crate) async fn raw_interfaces(&self) -> Result<Vec<Interface>> {
+        self.backend.interfaces().await
+    }
+
     /// Validates `iface` and checks that it is a Wi-Fi interface. Returns the
     /// full interface list it fetched.
-    async fn ensure_wifi_iface(&self, iface: &str) -> Result<Vec<Interface>> {
+    pub(crate) async fn ensure_wifi_iface(&self, iface: &str) -> Result<Vec<Interface>> {
         validate_iface_name(iface)?;
         let interfaces = self.backend.interfaces().await?;
         if interfaces
@@ -676,10 +739,10 @@ impl WifiService {
         }
     }
 
-    /// Marks `iface` as held by a free/unfree/reconcile step until the guard
-    /// drops. Fails with [`Error::Busy`] if another step holds it or, when
-    /// `block_on_connect`, if a connect is running on it.
-    fn hold(&self, iface: &str, block_on_connect: bool) -> Result<ExclusiveGuard> {
+    /// Marks `iface` as held by a free/unfree/reconcile/hotspot step until
+    /// the guard drops. Fails with [`Error::Busy`] if another step holds it
+    /// or, when `block_on_connect`, if a connect is running on it.
+    pub(crate) fn hold(&self, iface: &str, block_on_connect: bool) -> Result<ExclusiveGuard> {
         let mut ops = lock(&self.operations);
         if block_on_connect && ops.is_connecting(iface) {
             return Err(Error::Busy(format!(
@@ -764,7 +827,7 @@ impl WifiService {
 
 /// Releases a [`WifiService::hold`] on drop (also when the future holding it
 /// is cancelled).
-struct ExclusiveGuard {
+pub(crate) struct ExclusiveGuard {
     operations: OperationMap,
     iface: String,
 }

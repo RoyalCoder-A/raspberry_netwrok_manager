@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../models/hotspot.dart';
 import '../models/network.dart';
 import '../models/vpn.dart';
 
@@ -98,6 +99,37 @@ abstract class PiApiClient {
   /// `DELETE /vpn/{id}` (204, no body).
   Future<void> deleteVpn(int id);
 
+  /// `GET /hotspot`: the configured hotspots and whether nftables is there.
+  Future<HotspotList> listHotspots();
+
+  /// `PUT /hotspot/{iface}`: creates or replaces the hotspot config of
+  /// [iface]. Throws [PiApiErrorKind.invalid] for a rejected field,
+  /// [PiApiErrorKind.notFound] when [iface] isn't Wi-Fi.
+  Future<Hotspot> configureHotspot(String iface, HotspotSettings settings);
+
+  /// `POST /hotspot/{iface}/enable` (202, usually `starting`). A 409 is
+  /// busy, or `conflict: interface is not free`; 503 means nftables or
+  /// NetworkManager is missing.
+  Future<Hotspot> enableHotspot(String iface);
+
+  /// `POST /hotspot/{iface}/disable`. Idempotent.
+  Future<Hotspot> disableHotspot(String iface);
+
+  /// `DELETE /hotspot/{iface}` (204, no body): turns it off and removes the
+  /// config.
+  Future<void> deleteHotspot(String iface);
+
+  /// `GET /hotspot/{iface}/clients`.
+  Future<List<HotspotClient>> hotspotClients(String iface);
+
+  /// `POST /hotspot/{iface}/clients/{mac}/block` or `/unblock`. Returns the
+  /// updated client list. A 409 is busy or the 64 blocked MACs limit.
+  Future<List<HotspotClient>> setHotspotClientBlocked(
+    String iface,
+    String mac, {
+    required bool blocked,
+  });
+
   /// Releases the underlying HTTP client.
   void close();
 }
@@ -112,6 +144,7 @@ class HttpPiApiClient implements PiApiClient {
     this.scanTimeout = const Duration(seconds: 15),
     this.vpnActionTimeout = const Duration(seconds: 15),
     this.vpnUploadTimeout = const Duration(seconds: 30),
+    this.hotspotActionTimeout = const Duration(seconds: 35),
   });
 
   final String host;
@@ -130,6 +163,13 @@ class HttpPiApiClient implements PiApiClient {
 
   /// Timeout for [createVpn] (up to 512 KiB body, sanitizing, disk writes).
   final Duration vpnUploadTimeout;
+
+  /// Timeout for hotspot changes (configure, enable, disable, delete,
+  /// block, unblock): the Pi applies a NetworkManager profile and loads the
+  /// firewall through a systemd unit before answering (worst case ~20 s:
+  /// deactivation wait plus the firewall job). Longer than the server's own
+  /// 30 s request timeout, so the Pi always answers first.
+  final Duration hotspotActionTimeout;
   final String _token;
   final http.Client _client = http.Client();
 
@@ -261,6 +301,71 @@ class HttpPiApiClient implements PiApiClient {
   );
 
   @override
+  Future<HotspotList> listHotspots() => _send(
+    () => _client.get(_uri(['hotspot']), headers: _authHeaders),
+    HotspotList.fromJson,
+  );
+
+  @override
+  Future<Hotspot> configureHotspot(String iface, HotspotSettings settings) =>
+      _send(
+        () => _client.put(
+          _uri(['hotspot', iface]),
+          headers: _jsonHeaders,
+          body: jsonEncode(settings.toJson()),
+        ),
+        Hotspot.fromWrappedJson,
+        timeout: hotspotActionTimeout,
+      );
+
+  @override
+  Future<Hotspot> enableHotspot(String iface) =>
+      _hotspotAction(iface, 'enable');
+
+  @override
+  Future<Hotspot> disableHotspot(String iface) =>
+      _hotspotAction(iface, 'disable');
+
+  Future<Hotspot> _hotspotAction(String iface, String action) => _send(
+    () => _client.post(
+      _uri(['hotspot', iface, action]),
+      headers: _jsonHeaders,
+      body: '{}',
+    ),
+    Hotspot.fromWrappedJson,
+    timeout: hotspotActionTimeout,
+  );
+
+  @override
+  Future<void> deleteHotspot(String iface) => _send(
+    () => _client.delete(_uri(['hotspot', iface]), headers: _authHeaders),
+    (_) {},
+    timeout: hotspotActionTimeout,
+  );
+
+  @override
+  Future<List<HotspotClient>> hotspotClients(String iface) => _send(
+    () =>
+        _client.get(_uri(['hotspot', iface, 'clients']), headers: _authHeaders),
+    HotspotClient.listFromJson,
+  );
+
+  @override
+  Future<List<HotspotClient>> setHotspotClientBlocked(
+    String iface,
+    String mac, {
+    required bool blocked,
+  }) => _send(
+    () => _client.post(
+      _uri(['hotspot', iface, 'clients', mac, blocked ? 'block' : 'unblock']),
+      headers: _jsonHeaders,
+      body: '{}',
+    ),
+    HotspotClient.listFromJson,
+    timeout: hotspotActionTimeout,
+  );
+
+  @override
   void close() {
     _client.close();
   }
@@ -313,15 +418,19 @@ class HttpPiApiClient implements PiApiClient {
 
   /// Tells the two kinds of 409 apart. The server uses 409 both for a busy
   /// interface (`Error::Busy`, "... busy" / "... in progress") and for the
-  /// free safety rule (`Error::Conflict`, "no other connected interface"),
+  /// free safety rule (`Error::Conflict`, "no other connected interface")
+  /// and the hotspot rule (`Error::Conflict`, "hotspot is on": a hotspot
+  /// keeps its interface free, so connect / free / unfree are refused),
   /// with only the `{"error"}` text differing. Heuristic: a message that
-  /// mentions "no other connected interface" is a conflict; everything else
-  /// (including unknown wording) stays [PiApiErrorKind.busy], the historical
-  /// meaning of 409.
-  static PiApiErrorKind _conflictKind(String message) =>
-      message.toLowerCase().contains('no other connected interface')
-      ? PiApiErrorKind.conflict
-      : PiApiErrorKind.busy;
+  /// mentions either rule is a conflict; everything else (including unknown
+  /// wording) stays [PiApiErrorKind.busy], the historical meaning of 409.
+  static PiApiErrorKind _conflictKind(String message) {
+    final m = message.toLowerCase();
+    return m.contains('no other connected interface') ||
+            m.contains('hotspot is on')
+        ? PiApiErrorKind.conflict
+        : PiApiErrorKind.busy;
+  }
 
   /// The server's `{"error": "..."}` message, or the reason phrase.
   static String _errorMessage(http.Response res) {

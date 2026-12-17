@@ -53,6 +53,13 @@ PrivateTmp=yes
 # rpi-netmgr-vpn<id>.service. Those run outside this unit's sandbox, so none
 # of the restrictions below apply to them, and this file needs no change for
 # them. Their configs live in /var/lib/rpi-netmgr/vpn (VPN_DIR).
+# The hotspot firewall works the same way: systemd runs
+# `/usr/sbin/nft -f /var/lib/rpi-netmgr/hotspot/firewall.nft` as the transient
+# oneshot unit rpi-netmgr-hotspot-fw.service, outside this sandbox, so this
+# unit still needs no CAP_NET_ADMIN. Hotspot configs live in
+# /var/lib/rpi-netmgr/hotspot (HOTSPOT_DIR). Clients are read from
+# /var/lib/NetworkManager/dnsmasq-<iface>.leases and /proc/net/arp (read-only
+# access, allowed by ProtectSystem=full) and from wpa_supplicant over D-Bus.
 CapabilityBoundingSet=
 AmbientCapabilities=
 # No /dev access needed: D-Bus is a socket under /run, bluetoothd owns HCI and

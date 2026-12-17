@@ -7,7 +7,8 @@ import '../../ble/pi_link.dart';
 import '../../data/pi_secrets.dart';
 import '../../models/network.dart';
 import '../../models/pi.dart';
-import '../wifi/network_picker_controller.dart' show transportErrorText;
+import '../wifi/network_picker_controller.dart'
+    show isHotspotOnConflict, transportErrorText;
 import '../wifi/wifi_transport.dart';
 
 /// Creates an HTTP client for the Pi at [host]:[port] with the API [token].
@@ -336,7 +337,7 @@ class DashboardController extends ChangeNotifier {
             'Dashboard: ${free ? 'free' : 'unfree'} failed '
             '(${e.kind.name})',
           );
-          error = freeErrorText(e, iface);
+          error = freeErrorText(e, iface, free: free);
         }
       }
       if (_closed) return error;
@@ -668,12 +669,28 @@ bool isRfc1918(String? ip) {
       (o[0] == 192 && o[1] == 168);
 }
 
-/// Short user-facing text for a failed free or unfree of [iface].
-String freeErrorText(WifiTransportException e, String iface) =>
-    switch (e.kind) {
-      WifiTransportErrorKind.conflict => 'Connect another interface first.',
-      _ => transportErrorText(e, iface),
-    };
+/// Short user-facing text for a failed free ([free] true) or unfree of
+/// [iface].
+///
+/// A conflict on free is the "no other connected interface" rule unless
+/// the server's message (HTTP only) says `hotspot is on`. Over BLE only the
+/// `conflict` code arrives, so a free conflict keeps the "connect another
+/// interface" text. Unfree has no such rule: its conflict is always the
+/// hotspot.
+String freeErrorText(
+  WifiTransportException e,
+  String iface, {
+  required bool free,
+}) {
+  if (isHotspotOnConflict(e) ||
+      (!free && e.kind == WifiTransportErrorKind.conflict)) {
+    return 'Turn off the hotspot on $iface first.';
+  }
+  return switch (e.kind) {
+    WifiTransportErrorKind.conflict => 'Connect another interface first.',
+    _ => transportErrorText(e, iface),
+  };
+}
 
 /// Short user-facing text for a BLE failure.
 String linkErrorText(PiLinkError e) => switch (e.kind) {

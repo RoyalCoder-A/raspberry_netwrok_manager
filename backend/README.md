@@ -5,6 +5,7 @@ Rust backend for the Raspberry Pi Network Manager. A single binary, `rpi-netmgr-
 - **HTTP API** (axum) under `/api/v1`, listening on `BIND_ADDR`. Every route except `/health` needs a Bearer token (see [HTTP API](#http-api)).
 - **BLE IP discovery and Wi-Fi provisioning** (Linux only, via BlueZ/`bluer`): a GATT service that lets the mobile app find the Pi's private IPv4 address, HTTP port and API token, and manage its Wi-Fi interfaces when the Pi has no network. Before the app can use it, it must unlock the service with a fixed PIN.
 - **Wi-Fi management** through NetworkManager over the system D-Bus: status, scan and connect, per Wi-Fi interface (`wlan0`, a USB dongle `wlan1`, …), with automatic revert to the previous network when a switch fails. A Wi-Fi interface can also be **freed** (kept disconnected for later use, e.g. a hotspot) while the Pi stays connected over another interface (see [Freeing a Wi-Fi interface](#freeing-a-wi-fi-interface)).
+- **Wi-Fi hotspot** (HTTP only) on a free Wi-Fi interface: SSID, WPA2 password, band and hidden flag; on/off; client list with block/unblock. Clients get their own subnet and reach only the Pi (no internet, no LAN), enforced with nftables (see [Hotspot](#hotspot)).
 - **OpenVPN configs** (HTTP only): upload `.ovpn` files, then connect and disconnect each one independently, optionally through an HTTP proxy. Several tunnels can be up at once; none becomes the default gateway or changes DNS. Each tunnel runs as a transient systemd unit started over D-Bus (see [OpenVPN](#openvpn)).
 
 The BLE part runs as a background task next to the HTTP server. If Bluetooth is unavailable (no adapter, `bluetoothd` down), the error is logged and BLE retries every 30 s. The HTTP API keeps running.
@@ -36,6 +37,13 @@ Workspace layout:
   ls -l /usr/sbin/openvpn      # must exist
   ```
   Only the binary is used; the package's own `openvpn@`/`openvpn-client@` units stay unused. Without it, `GET /vpn` reports `"openvpn_installed":false` and connecting fails with `503`; uploading, listing, editing and deleting configs still work. Tunnels are started by **systemd** (`org.freedesktop.systemd1` over the system D-Bus; root is allowed by default), so systemd must be the init system.
+- **nftables** (only for the hotspot feature):
+  ```sh
+  sudo apt install nftables
+  ls -l /usr/sbin/nft          # must exist
+  ```
+  Only the binary is used (the `nftables.service` ruleset is left alone). Without it, `GET /hotspot` reports `"firewall_available":false` and turning a hotspot on fails with `503`: NetworkManager's shared mode would otherwise NAT hotspot clients to the internet. The ruleset is loaded by **systemd** as a transient oneshot unit, like the VPN tunnels.
+  A **5 GHz** hotspot also needs a regulatory country (e.g. `sudo raspi-config` → Localisation → WLAN Country, or `iw reg get` not showing `country 00`) and driver support for AP mode on 5 GHz; otherwise the hotspot shows `failed` with NetworkManager's error.
 - Build dependencies (only for a native Linux build; `deploy/build-arm64.sh` brings its own in Docker):
   ```sh
   sudo apt install build-essential pkg-config libdbus-1-dev
@@ -91,6 +99,7 @@ cargo build
 | `API_TOKEN_FILE` | `/var/lib/rpi-netmgr/api-token` | HTTP API token file. Created on first start (64 hex chars from the OS RNG, mode `0600`, written atomically); reused afterwards; regenerated if its content is invalid. The systemd unit creates the directory with `StateDirectory=rpi-netmgr` (`StateDirectoryMode=0700`). |
 | `FREE_IFACES_FILE` | `/var/lib/rpi-netmgr/free-ifaces.json` | Persisted set of freed Wi-Fi interfaces, JSON `{"ifaces":["wlan0",…]}`. Written atomically (temp file `0600`, then rename; missing parent dirs created `0700`) on every free/unfree. Missing → nothing is free. Unreadable or corrupt → a warning is logged and nothing is free (the next free/unfree rewrites it). An empty value is a startup error. Lives in the same `StateDirectory` as the token, so it survives reboots, updates and rollbacks. |
 | `VPN_DIR` | `/var/lib/rpi-netmgr/vpn` | Stored OpenVPN configs (see [OpenVPN](#openvpn)): `index.json` plus one `<id>/` directory per config. Created `0700` on first upload; every file is written atomically with mode `0600`. Missing → no configs. Unreadable or corrupt index → a warning is logged and the store is empty. An empty value is a startup error. Inside the same `StateDirectory`, so it survives reboots, updates and rollbacks. |
+| `HOTSPOT_DIR` | `/var/lib/rpi-netmgr/hotspot` | Hotspot state (see [Hotspot](#hotspot)): `config.json` (per-interface SSID, password, band, hidden, enabled, subnet index, blocked MACs) and `firewall.nft` (the last rendered ruleset). Created `0700`; every file is written atomically with mode `0600` (it holds the hotspot passwords). Missing → no hotspots. Unreadable or corrupt → a warning is logged and the store is empty. An empty value is a startup error. Inside the same `StateDirectory`, so it survives reboots, updates and rollbacks. |
 | `BLE_ENABLED` | `true` on Linux, `false` elsewhere | Enables BLE IP discovery. Accepts only `true`/`false`/`1`/`0` (any case). Any other value, including an empty string, is a startup error. If set to `true` on a non-Linux system, a warning is logged and BLE is skipped; `BLE_PIN` is then not required. |
 | `BLE_PIN` | *(none; required when BLE is enabled)* | App-level PIN, **6–16 ASCII digits**. Missing or invalid → the server refuses to start. It is never logged, and it is redacted in `Debug` output. |
 | `BLE_DEVICE_NAME` | the Pi's hostname, else `rpi-netmgr` | BLE local name in the advertisement. When unset, the hostname is read from `/proc/sys/kernel/hostname` (file read, no command) and sanitized: trimmed, only ASCII letters, digits, `-`, `_` and `.` kept, cut to **20 bytes**. If the hostname can't be read or nothing is left, `rpi-netmgr` is used. An explicit value is used as given; it must not be empty or whitespace-only (startup error). Keep it at 20 bytes or less so it fits in the scan response. |
@@ -104,6 +113,7 @@ The reported IP is computed when `BIND_ADDR` is unspecified (`0.0.0.0`). Interfa
 
 1. Only **private RFC1918 IPv4** addresses: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. Public, loopback and link-local addresses are ignored.
 2. **Virtual interfaces are skipped:** `lo`, `docker*`, `br-*`, `veth*`, `virbr*`.
+   **Hotspot interfaces are always skipped** (also when set as `BLE_IFACE`): while a hotspot is enabled on an interface, its address is the hotspot gateway `10.42.<k>.1`, which a phone on the uplink can't reach. With `BLE_IFACE` set to such an interface, the result is "no IP".
 3. If `BLE_IFACE` is set, only that interface is used. If it has no private IPv4, the result is "no IP".
 4. Otherwise, rank by type: **wired** (`eth*`, `en*`) before **wireless** (`wlan*`, `wl*`) before everything else.
 5. Ties are broken by interface name, then by IP, so the result is deterministic.
@@ -137,6 +147,13 @@ The token is the content of `API_TOKEN_FILE` (default `/var/lib/rpi-netmgr/api-t
 | `POST /vpn/{id}/connect` (no body) | `202 {"config":VpnConfig}` (usually `connecting`; poll `GET /vpn`) | 401, 404, 409 busy, 500, 503 openvpn or systemd missing |
 | `POST /vpn/{id}/disconnect` (no body) | `200 {"config":VpnConfig}` | 401, 404, 409 busy, 500, 503 |
 | `DELETE /vpn/{id}` | `204` (tunnel stopped, files removed) | 401, 404, 409 busy, 500, 503 |
+| `GET /hotspot` | `200 {"firewall_available":bool,"hotspots":[Hotspot]}` (configured interfaces only, sorted) | 401, 503 |
+| `PUT /hotspot/{iface}` body `{"ssid","password","band"?:"2.4"\|"5","hidden"?:bool}` (max 4 KiB) | `200 {"hotspot":Hotspot}`. Creates or replaces the config (a new one is off). If the hotspot is on, the profile is re-applied and re-activated. | 400 invalid field or malformed body, 401, 404 unknown or not Wi-Fi, 409 busy or no subnet left, 500, 503 |
+| `POST /hotspot/{iface}/enable` (no body) | `202 {"hotspot":Hotspot}` (usually `starting`; poll `GET /hotspot`) | 400, 401, 404 not Wi-Fi or not configured, 409 busy or `conflict: interface is not free`, 500, 503 nftables missing or NetworkManager/systemd down |
+| `POST /hotspot/{iface}/disable` (no body) | `200 {"hotspot":Hotspot}`. Idempotent. | 400, 401, 404, 409 busy, 500, 503 |
+| `DELETE /hotspot/{iface}` | `204`: turns it off, then deletes the profile and the config | 400, 401, 404, 409 busy, 500, 503 |
+| `GET /hotspot/{iface}/clients` | `200 {"clients":[Client]}` | 400, 401, 404, 500, 503 |
+| `POST /hotspot/{iface}/clients/{mac}/block` and `…/unblock` (no body) | `200 {"clients":[Client]}`. The firewall is re-applied if the hotspot is on. Idempotent. | 400 bad name or MAC, 401, 404, 409 busy or 64 MACs already blocked, 500, 503 |
 
 Shapes:
 - **Interface:** `{"name":"wlan0","kind":"wifi"|"ethernet","state":"connected"|"connecting"|"disconnected"|"unavailable","ssid":str|null,"signal":0-100|null,"ipv4":"192.168.1.20"|null,"operation":Operation|null,"free":bool}` (`free` is always `false` for Ethernet)
@@ -144,6 +161,8 @@ Shapes:
 - **Operation** (latest connect on that interface): `{"state":"connecting"|"succeeded"|"failed","ssid":"Home","error":null|"wrong_password"|"not_found"|"timeout"|"failed","reverted":bool}`
 - **VpnConfig:** `{"id":1-16,"name":"Home","device":"rvpn3","state":"disconnected"|"connecting"|"connected"|"failed","ipv4":"10.8.0.6"|null,"autoconnect":bool,"username":str|null,"proxy":{"host","port","username":str|null}|null}`. Never contains a password or the config text.
 - **Proxy** (request): `{"host":"proxy.lan","port":3128,"username"?:str,"password"?:str}`. Username and password are given together (Basic auth) or not at all.
+- **Hotspot:** `{"interface":"wlan1","ssid":"PiNet","password":"…","band":"2.4"|"5","hidden":bool,"enabled":bool,"state":"off"|"starting"|"on"|"failed","error":str|null,"gateway":"10.42.1.1","subnet":"10.42.1.0/24","clients_connected":n}`. `state` is `failed` when the hotspot is enabled but neither active nor activating; `error` is the last activation error. The password is returned to the authenticated owner (like a router's admin page) and nowhere else.
+- **Client:** `{"mac":"aa:bb:cc:dd:ee:ff","ip":str|null,"hostname":str|null,"connected":bool,"blocked":bool}`. Sorted: connected first, then by MAC.
 - **Errors:** `{"error":"<message>"}` with the status codes above. Busy errors start with `busy: `, conflicts with `conflict: `.
 
 Input rules (the same over BLE): interface name `^[a-zA-Z0-9_-]{1,15}$` and must be a Wi-Fi interface; SSID 1–32 bytes of UTF-8 without control characters; password `null` for open networks, else 8–63 printable ASCII characters or exactly 64 hex characters.
@@ -216,6 +235,28 @@ Caveats:
 - Routes from two tunnels can overlap; the most recently connected one wins in the main table.
 - A tunnel that only gets an IPv6 address stays `connecting` (the state needs an IPv4).
 - Using the tunnels (hotspot, forwarding, NAT, policy routing) is up to later features via the `rvpn<id>` devices.
+
+### Hotspot
+
+A **free** Wi-Fi interface (see [Freeing a Wi-Fi interface](#freeing-a-wi-fi-interface)) can run an access point. HTTP only (a free interface implies another uplink).
+
+**Local only.** Each hotspot gets its own subnet `10.42.<k>.0/24` with the Pi at `10.42.<k>.1`, where `k` is the lowest of 1–254 not used by another hotspot config (assigned when the config is created, then fixed). NetworkManager's shared mode runs dnsmasq for DHCP and DNS. Clients reach only the Pi: **nothing is forwarded** from or to a hotspot interface (no internet, no LAN). Routing hotspot traffic is a later feature. If the uplink LAN itself uses `10.42.<k>.0/24`, the subnets collide (rare; the subnet isn't editable).
+
+**NetworkManager profile.** One profile per interface, id `rpi-netmgr-hotspot-<iface>`, created over D-Bus and updated in place afterwards (no duplicates): `802-11-wireless` `mode=ap`, `ssid`, `band=bg|a`, `hidden`; `802-11-wireless-security` `key-mgmt=wpa-psk`, `psk`, `proto=rsn`, `pairwise=ccmp`, `group=ccmp`, `pmf=1` (disabled, needed for brcmfmac); `ipv4` `method=shared` with `address-data` `10.42.<k>.1/24`; `ipv6` `method=disabled`; `interface-name=<iface>`, `autoconnect=false`. It is activated with `ActivateConnection` on the device. Settings: SSID 1–32 bytes, WPA2 password always required (8–63 printable ASCII or 64 hex), band `2.4` (default) or `5`, hidden flag. The password is never logged.
+
+**Isolation with nftables.** The server renders the complete ruleset of its own table `inet rpi_netmgr_hotspot` into `HOTSPOT_DIR/firewall.nft` (`0600`) and asks systemd to run `/usr/sbin/nft -f <file>` as the transient oneshot unit `rpi-netmgr-hotspot-fw.service`, waiting for the job result (the server itself spawns no process). The table drops all forwarding from and to every hotspot interface (`forward` hook, priority -150; a drop is final, so NetworkManager's own NAT rules can't forward hotspot traffic) and all traffic from blocked MACs (`prerouting`, by source MAC). With no hotspot on, the file only removes the table. Only validated interface names and canonical MACs go into the file. Order: **on** = firewall first, then activation; **off** = deactivation (waited for, up to 5 s) first, then firewall. While any hotspot is on, the firewall is re-loaded every 30 s, so a reboot or a flush (e.g. `nftables.service` restart) is repaired within 30 s. Without `/usr/sbin/nft`, turning a hotspot on returns `503`.
+
+**Clients.** Connected stations come from wpa_supplicant over D-Bus (`fi.w1.wpa_supplicant1`, `Stations`), falling back to complete `/proc/net/arp` entries on the interface. IPs and hostnames come from NetworkManager's dnsmasq lease file `/var/lib/NetworkManager/dnsmasq-<iface>.leases` (at most 64 KiB read). The list is connected ∪ leased ∪ blocked, one row per MAC. **Block** drops all IP traffic from that MAC, DHCP included (at most 64 per hotspot); the device may stay associated, because NetworkManager's AP mode has no real "kick".
+
+**Interface rules.**
+- A hotspot only turns on while its interface is free: otherwise `409 conflict: interface is not free`.
+- While a hotspot is on, its interface stays free: `POST /wifi/{iface}/unfree`, `…/connect` and `…/free` (and the BLE equivalents) return `409 {"error":"conflict: hotspot is on"}` (BLE: `conflict`). Turn the hotspot off first. The 30 s free-interface pass leaves such an interface alone.
+- A hotspot step, a connect and a free/unfree on the same interface exclude each other (`409 busy: …`).
+- The config is kept when the hotspot is turned off or the interface is used again; `DELETE` removes it.
+
+**Persistence.** The on/off state is stored in `HOTSPOT_DIR/config.json`. At startup (after the free-interface pass, within the same 15 s bound) and every 30 s, the server re-loads the firewall and re-activates every enabled hotspot whose interface is present, free, not busy and not up (the last error shows in `error`). Absent or not-free interfaces are never touched; failures are logged at `warn`. Debugging: `journalctl -u rpi-netmgr-hotspot-fw`, `sudo nft list table inet rpi_netmgr_hotspot`, `nmcli connection show rpi-netmgr-hotspot-<iface>`.
+
+Caveat: while a hotspot is active, NetworkManager's shared mode sets `net.ipv4.ip_forward=1` globally. The drop rules only cover hotspot interfaces; other forwarding on the Pi is unchanged by this feature.
 
 ## BLE GATT contract
 
@@ -389,6 +430,24 @@ Requires `sudo apt install openvpn` and at least one working `.ovpn` (ideally on
 - [ ] **Reboot**: with one config connected and one disconnected, `sudo reboot`. Afterwards the first is `connected` again and the second stays down. `sudo systemctl restart rpi-netmgr` doesn't drop the running tunnels.
 - [ ] **Delete**: `DELETE /vpn/1` on a connected config → `204`; the unit is stopped, `/var/lib/rpi-netmgr/vpn/1` is gone, and the next upload reuses id 1. `DELETE /vpn/0`, `/vpn/17` and `/vpn/abc` → `404`.
 - [ ] **Busy**: requests on the same config that overlap (e.g. a `DELETE /vpn/1` sent while a `PATCH` restart of config 1 is still running) → the later one gets `409 busy: …`; requests on different configs never block each other.
+
+### Hotspot checklist
+
+Requires `sudo apt install nftables`, a free Wi-Fi interface (here `wlan1`, a USB dongle; `wlan0` works the same) and a client that reaches the Pi over `eth0` or `wlan0`. `T` = `-H "Authorization: Bearer <token>"`, base `http://<pi-ip>:8080/api/v1`.
+
+- [ ] **No nftables**: before installing it, `GET /hotspot` → `"firewall_available":false`; `POST /hotspot/wlan1/enable` → `503`. After `sudo apt install nftables`: `true`.
+- [ ] **Configure**: `PUT /hotspot/wlan1` with `{"ssid":"PiNet","password":"secret123"}` → `200`, `"enabled":false`, `"subnet":"10.42.1.0/24"`. `sudo ls -l /var/lib/rpi-netmgr/hotspot` shows `-rw-------` files. A 7-character password → `400`; malformed JSON → `400` with the generic message (no password echoed). `PUT /hotspot/eth0` → `404`.
+- [ ] **Not free**: with `wlan1` in normal use, `POST /hotspot/wlan1/enable` → `409 conflict: interface is not free`.
+- [ ] **AP comes up**: free `wlan1`, then `POST /hotspot/wlan1/enable` → `202` (`starting`); `GET /hotspot` turns `on` within a few seconds. A phone sees `PiNet` (WPA2) and joins with the password. `nmcli connection show` has exactly one `rpi-netmgr-hotspot-wlan1`; `sudo nft list table inet rpi_netmgr_hotspot` shows the forward drops for `wlan1`; `journalctl -u rpi-netmgr-hotspot-fw` shows a successful run.
+- [ ] **Client address**: the phone gets `10.42.1.x`, can open `http://10.42.1.1:8080/api/v1/health`, and `GET /hotspot/wlan1/clients` lists it as connected with IP and hostname; `clients_connected` is 1.
+- [ ] **No internet from the client**: on the phone (mobile data off), any website and `ping 1.1.1.1` fail; LAN hosts behind `eth0` are unreachable too.
+- [ ] **Busy and conflicts**: while on, `POST /wifi/wlan1/unfree`, `…/connect` and `…/free` → `409 conflict: hotspot is on`; the app disables those buttons.
+- [ ] **Block**: `POST /hotspot/wlan1/clients/<phone-mac>/block` → `200` with `"blocked":true`; the phone loses all traffic to the Pi, and after forgetting and rejoining the network it gets **no DHCP lease**. `…/unblock` restores it. `…/clients/zz:zz/block` → `400`.
+- [ ] **Settings change**: `PUT` a new SSID while on → the AP restarts with the new SSID. Band `"5"` on a Pi with a country code set → the AP comes up on 5 GHz (otherwise `failed` with an `error`). `"hidden":true` → the SSID isn't broadcast but joining by name works.
+- [ ] **Survives reboot**: `sudo reboot` with the hotspot on → it comes back (`on`), the firewall table exists again, and the phone rejoins with no internet.
+- [ ] **Flush is repaired**: `sudo nft flush ruleset` (or `sudo systemctl restart nftables`) → within 30 s the `rpi_netmgr_hotspot` table is back.
+- [ ] **Disable / delete**: `POST /hotspot/wlan1/disable` → `200` `off`; the AP disappears, the table is gone, `wlan1` stays free and the config stays. `DELETE /hotspot/wlan1` → `204`; the profile and the config are gone.
+- [ ] **No secrets in logs**: `journalctl -u rpi-netmgr` contains no hotspot password.
 
 ## Deploy to a Pi
 

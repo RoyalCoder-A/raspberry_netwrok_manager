@@ -1,10 +1,14 @@
-//! Network-stack adapters that implement [`WifiBackend`] and [`VpnBackend`].
+//! Network-stack adapters that implement [`WifiBackend`], [`VpnBackend`]
+//! and [`HotspotBackend`].
 //!
-//! On Linux the server drives NetworkManager ([`nm::NmBackend`]) and systemd
-//! ([`systemd::SystemdBackend`]) over the system D-Bus. Other platforms get
-//! [`UnavailableBackend`] and [`UnavailableVpnBackend`], so the server still
-//! builds and runs for development.
+//! On Linux the server drives NetworkManager ([`nm::NmBackend`]), systemd
+//! ([`systemd::SystemdBackend`]) and, for hotspots, both plus wpa_supplicant
+//! ([`hotspot::NmHotspotBackend`]) over the system D-Bus. Other platforms
+//! get [`UnavailableBackend`], [`UnavailableVpnBackend`] and
+//! [`UnavailableHotspotBackend`], so the server still builds and runs for
+//! development.
 
+pub mod hotspot;
 pub mod nm;
 pub mod systemd;
 
@@ -14,6 +18,7 @@ use std::time::Duration;
 
 use rpi_netmgr_core::{
     Error, Result,
+    hotspot::{HotspotBackend, HotspotProfile, Lease, LinkState, MacAddr},
     vpn::{UnitState, VpnBackend},
     wifi::{
         BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest, Connected, Interface,
@@ -120,5 +125,73 @@ impl WifiBackend for UnavailableBackend {
 
     fn disconnect<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Err(Error::Unavailable(UNAVAILABLE.into())) })
+    }
+}
+
+/// The hotspot backend for this platform.
+pub fn hotspot_backend() -> Arc<dyn HotspotBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(hotspot::NmHotspotBackend::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(UnavailableHotspotBackend)
+    }
+}
+
+/// A hotspot backend for platforms without NetworkManager and systemd:
+/// every change fails with [`Error::Unavailable`] (503), nftables counts as
+/// not installed, every hotspot is off and has no stations or leases. Configs
+/// can still be stored, listed and deleted for development (`delete` only
+/// works for a disabled hotspot, which is the only kind there can be).
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub struct UnavailableHotspotBackend;
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+const HOTSPOT_UNAVAILABLE: &str = "hotspots are only supported on Linux";
+
+impl HotspotBackend for UnavailableHotspotBackend {
+    fn apply_profile<'a>(
+        &'a self,
+        _iface: &'a str,
+        _profile: &'a HotspotProfile,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(HOTSPOT_UNAVAILABLE.into())) })
+    }
+
+    fn activate<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(HOTSPOT_UNAVAILABLE.into())) })
+    }
+
+    /// Nothing can be active, so there is nothing to deactivate.
+    fn deactivate<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// No profile can exist, so there is nothing to delete.
+    fn delete_profile<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn link_state<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<LinkState>> {
+        Box::pin(async { Ok(LinkState::Off) })
+    }
+
+    fn stations<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<Vec<MacAddr>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn leases<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<Vec<Lease>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn apply_firewall<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(HOTSPOT_UNAVAILABLE.into())) })
+    }
+
+    fn firewall_available(&self) -> bool {
+        false
     }
 }

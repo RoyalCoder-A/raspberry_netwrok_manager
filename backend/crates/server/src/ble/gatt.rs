@@ -182,10 +182,12 @@ async fn run_once(ctx: &Arc<Ctx>) -> anyhow::Result<Infallible> {
 }
 
 /// `current_net_info` enumerates interfaces with a blocking syscall, so it
-/// runs on the blocking pool.
+/// runs on the blocking pool. Interfaces with a hotspot enabled are skipped
+/// (their address is the hotspot gateway, unreachable for the phone).
 async fn compute_info(ctx: &Ctx) -> anyhow::Result<NetInfo> {
     let (bind_addr, iface) = (ctx.bind_addr, ctx.iface.clone());
-    tokio::task::spawn_blocking(move || current_net_info(bind_addr, iface.as_deref()))
+    let exclude = ctx.services.wifi.hotspot_ifaces();
+    tokio::task::spawn_blocking(move || current_net_info(bind_addr, iface.as_deref(), &exclude))
         .await
         .context("network info task failed")
 }

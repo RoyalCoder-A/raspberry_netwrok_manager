@@ -27,13 +27,23 @@
 //! Failed units are deliberately *not* garbage-collected
 //! (`CollectMode` stays default), so a failed tunnel shows as `failed` and
 //! the reconciler doesn't restart it in a loop.
+//!
+//! The hotspot firewall ([`FirewallRunner`]) uses the same mechanism: it runs
+//! `/usr/sbin/nft -f <HOTSPOT_DIR/firewall.nft>` as the transient oneshot
+//! unit [`FIREWALL_UNIT`](rpi_netmgr_core::hotspot::FIREWALL_UNIT) and waits for systemd's `JobRemoved` signal of its
+//! start job (a oneshot's start job finishes when the process exits): result
+//! `done` is success, anything else (`failed`, `timeout`, …) an error. Loads
+//! run one at a time (async mutex), and `nft` reads the file when it runs, so
+//! the last load always applies the latest ruleset. The unit uses
+//! `CollectMode=inactive-or-failed`, so it is unloaded after every run.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-pub use dbus::SystemdBackend;
+pub use dbus::{FirewallRunner, SystemdBackend};
+pub use rpi_netmgr_core::hotspot::NFT_PATH;
 
 /// The OpenVPN binary (Debian/Raspberry Pi OS `openvpn` package).
 pub const OPENVPN_BIN: &str = "/usr/sbin/openvpn";
@@ -48,6 +58,19 @@ pub const STOP_WAIT: Duration = Duration::from_secs(10);
 /// Poll interval while waiting for a stop.
 pub const STOP_POLL: Duration = Duration::from_millis(200);
 
+/// Upper bound for one firewall load (the `nft -f` oneshot job; loading a
+/// few-line file takes milliseconds). Kept short so a hotspot request
+/// (deactivate wait 5 s + a stuck earlier run's stop wait 10 s + this) stays
+/// below the HTTP timeout of 30 s.
+pub const FIREWALL_JOB_TIMEOUT: Duration = Duration::from_secs(10);
+/// `JobRemoved` result of a job that succeeded.
+pub const JOB_DONE: &str = "done";
+
+/// Whether nftables is installed (one `stat` of [`NFT_PATH`]).
+pub fn nft_installed() -> bool {
+    std::path::Path::new(NFT_PATH).is_file()
+}
+
 /// Whether the OpenVPN binary is installed (one `stat`).
 pub fn openvpn_installed() -> bool {
     std::path::Path::new(OPENVPN_BIN).is_file()
@@ -56,20 +79,26 @@ pub fn openvpn_installed() -> bool {
 #[cfg(target_os = "linux")]
 mod dbus {
     use std::path::Path;
+    use std::time::Duration;
 
+    use futures::StreamExt;
     use rpi_netmgr_core::{
         Error, Result,
+        hotspot::FIREWALL_UNIT,
         vpn::{BoxFuture, UnitState, VpnBackend},
     };
     use tokio::sync::Mutex;
-    use zbus::{Connection, Variant, fdo, proxy::CacheProperties};
+    use zbus::{Connection, OwnedObjectPath, Variant, fdo, proxy::CacheProperties};
 
-    use super::{ERR_NO_SUCH_UNIT, ERR_UNIT_EXISTS, OPENVPN_BIN, STOP_POLL, STOP_WAIT};
+    use super::{
+        ERR_NO_SUCH_UNIT, ERR_UNIT_EXISTS, FIREWALL_JOB_TIMEOUT, JOB_DONE, NFT_PATH, OPENVPN_BIN,
+        STOP_POLL, STOP_WAIT,
+    };
 
     const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1";
 
     mod proxies {
-        use zbus::{OwnedObjectPath, Variant, proxy};
+        use zbus::{ObjectPath, OwnedObjectPath, Variant, proxy};
 
         #[proxy(
             interface = "org.freedesktop.systemd1.Manager",
@@ -93,6 +122,18 @@ mod dbus {
             fn reset_failed_unit(&self, name: &str) -> zbus::Result<()>;
 
             fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
+
+            /// Enables signals such as `JobRemoved` for this client.
+            fn subscribe(&self) -> zbus::Result<()>;
+
+            #[zbus(signal)]
+            fn job_removed(
+                &self,
+                id: u32,
+                job: ObjectPath<'_>,
+                unit: &str,
+                result: &str,
+            ) -> zbus::Result<()>;
         }
 
         #[proxy(
@@ -263,6 +304,22 @@ mod dbus {
 
         async fn stop_impl(&self, unit: &str) -> Result<()> {
             let (conn, manager) = self.manager().await?;
+            self.stop_and_wait(&conn, &manager, unit).await?;
+            // A tunnel that was stopped on purpose shouldn't read as failed
+            // (openvpn may exit non-zero on SIGTERM); this also unloads it.
+            let _ = manager.reset_failed_unit(unit).await;
+            Ok(())
+        }
+
+        /// `StopUnit(unit, "replace")` ("not loaded" counts as success),
+        /// then waits up to [`STOP_WAIT`] until the unit is down. On timeout
+        /// a warning is logged and the call still succeeds.
+        async fn stop_and_wait(
+            &self,
+            conn: &Connection,
+            manager: &ManagerProxy<'_>,
+            unit: &str,
+        ) -> Result<()> {
             match manager.stop_unit(unit, "replace").await {
                 Ok(_job) => {}
                 Err(e) if is_not_loaded(&e) => return Ok(()),
@@ -273,24 +330,135 @@ mod dbus {
             // the same name doesn't race with the stop job.
             let deadline = tokio::time::Instant::now() + STOP_WAIT;
             loop {
-                let state = match Self::active_state(&conn, &manager, unit).await {
+                let state = match Self::active_state(conn, manager, unit).await {
                     Ok(Some(s)) => UnitState::from_active_state(&s),
                     Ok(None) => return Ok(()),
                     Err(e) => return Err(self.map_err(e).await),
                 };
                 if matches!(state, UnitState::Inactive | UnitState::Failed) {
-                    break;
+                    return Ok(());
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    tracing::warn!(unit, ?state, "VPN unit did not stop in time");
+                    tracing::warn!(unit, ?state, "unit did not stop in time");
                     return Ok(());
                 }
                 tokio::time::sleep(STOP_POLL).await;
             }
-            // A tunnel that was stopped on purpose shouldn't read as failed
-            // (openvpn may exit non-zero on SIGTERM); this also unloads it.
+        }
+
+        /// Runs `argv` (absolute binary first) as the transient oneshot unit
+        /// `unit` and waits up to `timeout` for its start job. Job result
+        /// [`JOB_DONE`] is success; any other result, or no result in time,
+        /// is an [`Error::Command`]. `argv` travels as a typed D-Bus value
+        /// (no shell).
+        async fn run_oneshot(
+            &self,
+            unit: &str,
+            description: &str,
+            argv: &[&str],
+            timeout: Duration,
+        ) -> Result<()> {
+            let (conn, manager) = self.manager().await?;
+            // systemd only emits `JobRemoved` to subscribed clients. A second
+            // `Subscribe` on the same connection fails harmlessly.
+            if let Err(e) = manager.subscribe().await {
+                tracing::debug!(error = %e, "systemd Subscribe failed");
+            }
+            // Listen before starting, so the job's signal can't be missed.
+            let mut removed = match manager.receive_job_removed().await {
+                Ok(s) => s,
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            // Unloads a failed earlier run; errors (not loaded) don't matter.
             let _ = manager.reset_failed_unit(unit).await;
-            Ok(())
+
+            let exec_start = vec![(argv[0], argv.to_vec(), false)];
+            let properties = [
+                ("Description", Variant::from(description)),
+                ("Type", Variant::from("oneshot")),
+                ("ExecStart", Variant::from(exec_start)),
+                ("CollectMode", Variant::from("inactive-or-failed")),
+            ];
+            let job: OwnedObjectPath = match manager
+                .start_transient_unit(unit, "replace", &properties, &[])
+                .await
+            {
+                Ok(job) => job,
+                Err(e) if is_method_error(&e, ERR_UNIT_EXISTS) => {
+                    // An earlier run is still loaded (e.g. its caller timed
+                    // out while it ran). Stop it, so this run starts afresh
+                    // and reads the current file.
+                    tracing::debug!(unit, "oneshot unit still loaded; stopping it first");
+                    self.stop_and_wait(&conn, &manager, unit).await?;
+                    let _ = manager.reset_failed_unit(unit).await;
+                    match manager
+                        .start_transient_unit(unit, "replace", &properties, &[])
+                        .await
+                    {
+                        Ok(job) => job,
+                        // Stopped but not yet unloaded: start the loaded
+                        // unit, which runs the same command (the file path
+                        // only depends on HOTSPOT_DIR).
+                        Err(e) if is_method_error(&e, ERR_UNIT_EXISTS) => {
+                            match manager.start_unit(unit, "replace").await {
+                                Ok(job) => job,
+                                Err(e) => return Err(self.map_err(e).await),
+                            }
+                        }
+                        Err(e) => return Err(self.map_err(e).await),
+                    }
+                }
+                Err(e) => return Err(self.map_err(e).await),
+            };
+
+            let outcome = tokio::time::timeout(timeout, async {
+                while let Some(signal) = removed.next().await {
+                    if let Ok(args) = signal.args()
+                        && args.job().as_str() == job.as_str()
+                    {
+                        return Some(args.result().to_string());
+                    }
+                }
+                None
+            })
+            .await;
+            match outcome {
+                Ok(Some(result)) if result == JOB_DONE => Ok(()),
+                Ok(Some(result)) => Err(Error::Command(format!(
+                    "{unit} failed (job result: {result})"
+                ))),
+                Ok(None) => Err(Error::Unavailable("systemd signal stream ended".into())),
+                Err(_) => Err(Error::Command(format!("{unit} did not finish in time"))),
+            }
+        }
+    }
+
+    /// Loads the hotspot firewall (`nft -f <file>`) as the transient oneshot
+    /// unit [`FIREWALL_UNIT`](rpi_netmgr_core::hotspot::FIREWALL_UNIT), one load at a time. See the module docs.
+    #[derive(Debug, Default)]
+    pub struct FirewallRunner {
+        systemd: SystemdBackend,
+        /// Serializes loads.
+        one_at_a_time: Mutex<()>,
+    }
+
+    impl FirewallRunner {
+        /// Loads the ruleset at `path` and waits for the result. `path` is
+        /// generated by the hotspot service (`HOTSPOT_DIR/firewall.nft`),
+        /// never taken from user input.
+        pub async fn load(&self, path: &Path) -> Result<()> {
+            let path = path.to_str().ok_or_else(|| {
+                Error::Unavailable("the firewall file path is not valid UTF-8".into())
+            })?;
+            let _guard = self.one_at_a_time.lock().await;
+            self.systemd
+                .run_oneshot(
+                    FIREWALL_UNIT,
+                    "rpi-netmgr hotspot firewall (nft -f)",
+                    &[NFT_PATH, "-f", path],
+                    FIREWALL_JOB_TIMEOUT,
+                )
+                .await
         }
     }
 

@@ -6,6 +6,12 @@
 //! validated by [`rpi_netmgr_core::wifi::WifiService`] before they get here;
 //! SSIDs and PSKs travel as typed D-Bus values (`ay` / `s`).
 //!
+//! It also manages the hotspot (access point) profile
+//! `rpi-netmgr-hotspot-<iface>` for [`super::hotspot`]: created with
+//! `Settings.AddConnection` or updated in place with
+//! `Settings.Connection.Update`, activated with `ActivateConnection` and
+//! deactivated with `DeactivateConnection`.
+//!
 //! The parsing helpers at the top of this file are plain functions so they
 //! can be unit-tested on any platform. The D-Bus client itself
 //! ([`NmBackend`]) is Linux-only.
@@ -14,6 +20,7 @@
 
 use std::net::Ipv4Addr;
 
+use rpi_netmgr_core::hotspot::{HotspotProfile, LinkState, profile_id};
 use rpi_netmgr_core::wifi::{ConnectErrorCode, InterfaceState};
 
 #[cfg(target_os = "linux")]
@@ -50,6 +57,7 @@ mod device_reason {
 
 /// `NMActiveConnectionState`.
 mod active_state {
+    pub const ACTIVATING: u32 = 1;
     pub const ACTIVATED: u32 = 2;
     pub const DEACTIVATED: u32 = 4;
 }
@@ -227,6 +235,10 @@ impl ActivationTracker {
 /// The fields of a saved connection profile this adapter cares about.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileInfo {
+    /// `connection.id`.
+    pub id: Option<String>,
+    /// `connection.uuid`.
+    pub uuid: Option<String>,
     /// `connection.type`.
     pub kind: Option<String>,
     /// `connection.interface-name` (unset or empty = any interface).
@@ -294,6 +306,12 @@ pub enum SettingValue {
     Str(String),
     Bytes(Vec<u8>),
     Bool(bool),
+    /// `i` (e.g. `pmf`).
+    Int(i32),
+    /// `as` (e.g. `proto`).
+    StrList(Vec<String>),
+    /// `aa{sv}` IPv4 `address-data`: `(address, prefix)` pairs.
+    Addresses(Vec<(String, u32)>),
 }
 
 /// `(section, [(key, value)])` pairs of a connection profile.
@@ -345,6 +363,111 @@ pub fn new_profile_settings(
     settings
 }
 
+/// `802-11-wireless-security.pmf` value "disable" (needed for brcmfmac).
+pub const PMF_DISABLE: i32 = 1;
+
+/// Settings of the hotspot (access point) profile [`profile_id`]`(iface)`,
+/// exactly as documented on
+/// [`rpi_netmgr_core::hotspot::HotspotBackend::apply_profile`]. `uuid` is the
+/// existing profile's uuid on update, a fresh one on creation. The result
+/// holds the PSK: never log it.
+pub fn ap_profile_settings(iface: &str, uuid: &str, profile: &HotspotProfile) -> ProfileSettings {
+    use SettingValue::*;
+    let list = |v: &str| StrList(vec![v.to_owned()]);
+    vec![
+        (
+            "connection",
+            vec![
+                ("type", Str(WIRELESS_TYPE.into())),
+                ("id", Str(profile_id(iface))),
+                ("uuid", Str(uuid.into())),
+                ("interface-name", Str(iface.into())),
+                ("autoconnect", Bool(false)),
+            ],
+        ),
+        (
+            WIRELESS_TYPE,
+            vec![
+                ("mode", Str("ap".into())),
+                ("ssid", Bytes(profile.ssid.as_bytes().to_vec())),
+                ("band", Str(profile.band.nm_band().into())),
+                ("hidden", Bool(profile.hidden)),
+            ],
+        ),
+        (
+            "802-11-wireless-security",
+            vec![
+                ("key-mgmt", Str("wpa-psk".into())),
+                ("psk", Str(profile.password.expose().into())),
+                ("proto", list("rsn")),
+                ("pairwise", list("ccmp")),
+                ("group", list("ccmp")),
+                ("pmf", Int(PMF_DISABLE)),
+            ],
+        ),
+        (
+            "ipv4",
+            vec![
+                ("method", Str("shared".into())),
+                (
+                    "address-data",
+                    Addresses(vec![(
+                        profile.address.to_string(),
+                        u32::from(profile.prefix),
+                    )]),
+                ),
+            ],
+        ),
+        ("ipv6", vec![("method", Str("disabled".into()))]),
+    ]
+}
+
+/// Indexes of the saved hotspot profiles of `iface`: the one(s) with id
+/// [`profile_id`]`(iface)` first, then access-point profiles with our id
+/// prefix bound to `iface`. The first one is updated in place; any others
+/// are duplicates.
+pub fn hotspot_profile_indexes(profiles: &[ProfileInfo], iface: &str) -> Vec<usize> {
+    let id = profile_id(iface);
+    let prefix = profile_id("");
+    let by_id = profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.id.as_deref() == Some(id.as_str()))
+        .map(|(i, _)| i);
+    let by_binding = profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.id.as_deref() != Some(id.as_str())
+                && p.id.as_deref().is_some_and(|i| i.starts_with(&prefix))
+                && p.kind.as_deref() == Some(WIRELESS_TYPE)
+                && p.mode.as_deref() == Some("ap")
+                && p.bound_iface() == Some(iface)
+        })
+        .map(|(i, _)| i);
+    by_id.chain(by_binding).collect()
+}
+
+/// Maps an `NMActiveConnectionState` of our hotspot profile to its
+/// [`LinkState`].
+pub fn ap_link_state(state: u32) -> LinkState {
+    match state {
+        active_state::ACTIVATING => LinkState::Starting,
+        active_state::ACTIVATED => LinkState::On,
+        _ => LinkState::Off,
+    }
+}
+
+/// Whether `s` looks like a UUID (`8-4-4-4-12` hex digits).
+pub fn is_uuid(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Whether `path` is a NetworkManager settings-connection object path (the
 /// only kind of [`rpi_netmgr_core::wifi::ConnRef`] this adapter hands out).
 pub fn is_settings_path(path: &str) -> bool {
@@ -361,12 +484,14 @@ pub fn is_settings_path(path: &str) -> bool {
 #[cfg(target_os = "linux")]
 mod dbus {
     use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard};
     use std::time::Duration;
 
     use futures::StreamExt;
     use futures::future::join_all;
     use rpi_netmgr_core::{
         Error, Result,
+        hotspot::{HotspotProfile, LinkState, profile_id},
         wifi::{
             BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest, Connected,
             Interface, InterfaceKind, WifiBackend, WifiNetwork,
@@ -382,9 +507,10 @@ mod dbus {
 
     use super::{
         Activation, ActivationTracker, DEVICE_TYPE_ETHERNET, DEVICE_TYPE_WIFI, ERR_NOT_ACTIVE,
-        NewProfileSecurity, ProfileInfo, ProfileSettings, SettingValue, ap_requires_password,
-        choose_profile, first_ipv4, interface_state, is_active_device_state, is_settings_path,
-        key_mgmt, new_profile_settings, signal_percent, ssid_from_bytes, stale_profiles,
+        NewProfileSecurity, ProfileInfo, ProfileSettings, SettingValue, active_state,
+        ap_link_state, ap_profile_settings, ap_requires_password, choose_profile, first_ipv4,
+        hotspot_profile_indexes, interface_state, is_active_device_state, is_settings_path,
+        is_uuid, key_mgmt, new_profile_settings, signal_percent, ssid_from_bytes, stale_profiles,
     };
 
     const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
@@ -419,6 +545,9 @@ mod dbus {
                 device: &ObjectPath<'_>,
                 specific_object: &ObjectPath<'_>,
             ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
+
+            fn deactivate_connection(&self, active_connection: &ObjectPath<'_>)
+            -> zbus::Result<()>;
         }
 
         #[proxy(
@@ -428,6 +557,11 @@ mod dbus {
         )]
         pub trait Settings {
             fn list_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+
+            fn add_connection(
+                &self,
+                connection: HashMap<&str, HashMap<&str, Variant<'_>>>,
+            ) -> zbus::Result<OwnedObjectPath>;
         }
     }
 
@@ -507,7 +641,7 @@ mod dbus {
 
     mod connection {
         use std::collections::HashMap;
-        use zbus::{OwnedObjectPath, OwnedVariant, proxy};
+        use zbus::{OwnedObjectPath, OwnedVariant, Variant, proxy};
 
         #[proxy(
             interface = "org.freedesktop.NetworkManager.Settings.Connection",
@@ -516,6 +650,11 @@ mod dbus {
         pub trait SettingsConnection {
             fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedVariant>>>;
             fn delete(&self) -> zbus::Result<()>;
+            /// Replaces all settings (and saves them to disk).
+            fn update(
+                &self,
+                properties: HashMap<&str, HashMap<&str, Variant<'_>>>,
+            ) -> zbus::Result<()>;
         }
 
         #[proxy(
@@ -525,6 +664,8 @@ mod dbus {
         pub trait ActiveConnection {
             #[zbus(property(emits_changed_signal = "false"))]
             fn connection(&self) -> zbus::Result<OwnedObjectPath>;
+            #[zbus(property(emits_changed_signal = "false"))]
+            fn id(&self) -> zbus::Result<String>;
             #[zbus(property(emits_changed_signal = "false"))]
             fn state(&self) -> zbus::Result<u32>;
 
@@ -587,6 +728,21 @@ mod dbus {
     #[derive(Debug, Default)]
     pub struct NmBackend {
         conn: Mutex<Option<Connection>>,
+        /// Hotspot profile last written per interface (see
+        /// [`AppliedAp`]). Never held across an `.await`.
+        applied_ap: StdMutex<HashMap<String, AppliedAp>>,
+    }
+
+    /// What [`NmBackend::apply_ap_profile`] last wrote for an interface: the
+    /// profile's object path and the exact settings (the PSK included, so a
+    /// password change is detected). Lets an unchanged re-apply (e.g. the
+    /// 30 s reconciler retrying a failed hotspot) skip `Update`, which would
+    /// rewrite the keyfile, and lets `activate_ap` skip listing all profiles.
+    /// In memory only; `Debug` redacts the PSK (via [`HotspotProfile`]).
+    #[derive(Debug, Clone)]
+    struct AppliedAp {
+        path: OwnedObjectPath,
+        profile: HotspotProfile,
     }
 
     impl NmBackend {
@@ -983,6 +1139,20 @@ mod dbus {
                             SettingValue::Str(s) => Variant::from(s.as_str()),
                             SettingValue::Bytes(b) => Variant::from(b.clone()),
                             SettingValue::Bool(b) => Variant::from(*b),
+                            SettingValue::Int(i) => Variant::from(*i),
+                            SettingValue::StrList(l) => {
+                                Variant::from(l.iter().map(String::as_str).collect::<Vec<&str>>())
+                            }
+                            SettingValue::Addresses(a) => Variant::from(
+                                a.iter()
+                                    .map(|(address, prefix)| {
+                                        HashMap::from([
+                                            ("address", Variant::from(address.as_str())),
+                                            ("prefix", Variant::from(*prefix)),
+                                        ])
+                                    })
+                                    .collect::<Vec<HashMap<&str, Variant<'_>>>>(),
+                            ),
                         };
                         (*key, v)
                     })
@@ -1197,6 +1367,8 @@ mod dbus {
                 .and_then(|m| m.remove(key))
                 .and_then(|v| String::try_from(v).ok())
         };
+        let id = take_str("connection", "id");
+        let uuid = take_str("connection", "uuid");
         let kind = take_str("connection", "type");
         let iface = take_str("connection", "interface-name");
         let mode = take_str(super::WIRELESS_TYPE, "mode");
@@ -1205,11 +1377,369 @@ mod dbus {
             .and_then(|m| m.remove("ssid"))
             .and_then(|v| Vec::<u8>::try_from(v).ok());
         ProfileInfo {
+            id,
+            uuid,
             kind,
             iface,
             ssid,
             mode,
             active_elsewhere: false,
+        }
+    }
+
+    // -- Hotspot (access point) profile -------------------------------------
+
+    /// D-Bus error of `DeactivateConnection` for a connection that isn't
+    /// active (any more).
+    const ERR_CONNECTION_NOT_ACTIVE: &str = "org.freedesktop.NetworkManager.ConnectionNotActive";
+    const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
+    /// Kernel source of random UUIDs (a plain file read, no process).
+    const UUID_PATH: &str = "/proc/sys/kernel/random/uuid";
+    /// Upper bound for waiting until a deactivated hotspot is down.
+    const DEACTIVATE_WAIT: Duration = Duration::from_secs(5);
+    const DEACTIVATE_POLL: Duration = Duration::from_millis(200);
+
+    /// Whether `err` means the object (e.g. an active connection that just
+    /// went down) no longer exists.
+    fn is_gone(err: &zbus::Error) -> bool {
+        matches!(
+            err,
+            zbus::Error::FDO(e) if matches!(
+                **e,
+                fdo::Error::UnknownObject(_)
+                    | fdo::Error::UnknownInterface(_)
+                    | fdo::Error::UnknownMethod(_)
+                    | fdo::Error::UnknownProperty(_)
+            )
+        )
+    }
+
+    /// The saved hotspot profiles of `iface` (see
+    /// [`hotspot_profile_indexes`]): the one to use first, then duplicates.
+    async fn hotspot_profiles(
+        conn: &Connection,
+        iface: &str,
+    ) -> zbus::Result<Vec<(OwnedObjectPath, ProfileInfo)>> {
+        let profiles = saved_profiles(conn).await?;
+        let infos: Vec<ProfileInfo> = profiles.iter().map(|(_, i)| i.clone()).collect();
+        Ok(hotspot_profile_indexes(&infos, iface)
+            .into_iter()
+            .map(|i| profiles[i].clone())
+            .collect())
+    }
+
+    /// The active connection of our hotspot profile on `iface` and its
+    /// `NMActiveConnectionState`. `None` if the interface is absent, nothing
+    /// is active on it, another connection is, or it vanished meanwhile.
+    async fn ap_active(
+        conn: &Connection,
+        iface: &str,
+    ) -> zbus::Result<Option<(OwnedObjectPath, u32)>> {
+        let Some(device) = find_wifi_device(conn, iface).await? else {
+            return Ok(None);
+        };
+        let dev = proxy_at!(DeviceProxy, conn, device.path).await?;
+        let ac_path = match dev.active_connection().await {
+            Ok(p) if p.as_str() != NO_OBJECT => p,
+            Ok(_) => return Ok(None),
+            Err(e) if is_gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let ac = proxy_at!(ActiveConnectionProxy, conn, ac_path.clone()).await?;
+        let read = async { Ok::<_, zbus::Error>((ac.id().await?, ac.state().await?)) };
+        match read.await {
+            Ok((id, state)) if id == profile_id(iface) => Ok(Some((ac_path, state))),
+            Ok(_) => Ok(None),
+            Err(e) if is_gone(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the settings object `path` still exists and is the hotspot
+    /// profile of `iface` (by id). `GetSettings` returns no secrets.
+    async fn is_our_profile(
+        conn: &Connection,
+        path: &OwnedObjectPath,
+        iface: &str,
+    ) -> zbus::Result<bool> {
+        let proxy = proxy_at!(SettingsConnectionProxy, conn, path.clone()).await?;
+        match proxy.get_settings().await {
+            Ok(settings) => {
+                Ok(profile_info(settings).id.as_deref() == Some(profile_id(iface).as_str()))
+            }
+            Err(e) if is_gone(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A fresh connection UUID from the kernel.
+    async fn new_uuid() -> Result<String> {
+        let read = tokio::task::spawn_blocking(|| std::fs::read_to_string(UUID_PATH)).await;
+        match read {
+            Ok(Ok(s)) if is_uuid(s.trim()) => Ok(s.trim().to_owned()),
+            _ => Err(Error::Command(
+                "could not generate a connection UUID".into(),
+            )),
+        }
+    }
+
+    impl NmBackend {
+        /// The (cached) system bus connection, e.g. for wpa_supplicant.
+        pub(crate) async fn bus(&self) -> Result<Connection> {
+            self.connection().await
+        }
+
+        /// Like [`Self::map_err`], with every occurrence of `secret` (the
+        /// PSK) removed from the message.
+        async fn map_err_redacted(&self, err: zbus::Error, secret: &str) -> Error {
+            match self.map_err(err).await {
+                Error::Command(m) if !secret.is_empty() => {
+                    Error::Command(m.replace(secret, "<redacted>"))
+                }
+                other => other,
+            }
+        }
+
+        /// Creates the hotspot profile of `iface`, or updates the existing
+        /// one in place (`Settings.Connection.Update`, keeping its uuid).
+        /// Duplicates are deleted, best effort. The PSK is never logged and
+        /// never put into an error.
+        pub(crate) async fn apply_ap_profile(
+            &self,
+            iface: &str,
+            profile: &HotspotProfile,
+        ) -> Result<()> {
+            let conn = self.connection().await?;
+            let known = self.applied(iface).filter(|a| a.profile == *profile);
+            if let Some(known) = known {
+                match is_our_profile(&conn, &known.path, iface).await {
+                    // Unchanged and still there: nothing to write.
+                    Ok(true) => return Ok(()),
+                    Ok(false) => self.forget_ap(iface),
+                    Err(e) => {
+                        self.forget_ap(iface);
+                        return Err(self.map_err(e).await);
+                    }
+                }
+            }
+            let result = self.write_ap_profile(&conn, iface, profile).await;
+            match &result {
+                Ok(path) => self.remember_ap(iface, path.clone(), profile),
+                Err(_) => self.forget_ap(iface),
+            }
+            result.map(|_| ())
+        }
+
+        /// Lists our profiles, updates the first in place (or adds a new
+        /// one) and deletes duplicates. Returns the profile's path.
+        async fn write_ap_profile(
+            &self,
+            conn: &Connection,
+            iface: &str,
+            profile: &HotspotProfile,
+        ) -> Result<OwnedObjectPath> {
+            let conn = conn.clone();
+            let found = match hotspot_profiles(&conn, iface).await {
+                Ok(f) => f,
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            let existing = found.first().map(|(path, info)| (path.clone(), info));
+            let uuid = match existing
+                .as_ref()
+                .and_then(|(_, info)| info.uuid.clone())
+                .filter(|u| is_uuid(u))
+            {
+                Some(u) => u,
+                None => new_uuid().await?,
+            };
+            let settings = ap_profile_settings(iface, &uuid, profile);
+            let result = async {
+                match existing {
+                    Some((path, _)) => {
+                        proxy_at!(SettingsConnectionProxy, &conn, path.clone())
+                            .await?
+                            .update(to_dbus(&settings))
+                            .await?;
+                        Ok(path)
+                    }
+                    None => {
+                        proxy_at!(SettingsProxy, &conn, SETTINGS_PATH)
+                            .await?
+                            .add_connection(to_dbus(&settings))
+                            .await
+                    }
+                }
+            }
+            .await;
+            let path = match result {
+                Ok(path) => path,
+                Err(e) => return Err(self.map_err_redacted(e, profile.password.expose()).await),
+            };
+            for (path, _) in found.iter().skip(1) {
+                let deleted = async {
+                    proxy_at!(SettingsConnectionProxy, &conn, path.clone())
+                        .await?
+                        .delete()
+                        .await
+                }
+                .await;
+                if let Err(e) = deleted
+                    && !is_gone(&e)
+                {
+                    tracing::debug!(error = %e, iface, "could not delete a duplicate hotspot profile");
+                }
+            }
+            Ok(path)
+        }
+
+        fn applied_ap(&self) -> StdMutexGuard<'_, HashMap<String, AppliedAp>> {
+            self.applied_ap.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn applied(&self, iface: &str) -> Option<AppliedAp> {
+            self.applied_ap().get(iface).cloned()
+        }
+
+        fn remember_ap(&self, iface: &str, path: OwnedObjectPath, profile: &HotspotProfile) {
+            self.applied_ap().insert(
+                iface.to_owned(),
+                AppliedAp {
+                    path,
+                    profile: profile.clone(),
+                },
+            );
+        }
+
+        fn forget_ap(&self, iface: &str) {
+            self.applied_ap().remove(iface);
+        }
+
+        /// `ActivateConnection(profile, device, "/")`; doesn't wait.
+        pub(crate) async fn activate_ap(&self, iface: &str) -> Result<()> {
+            let conn = self.connection().await?;
+            let device = match find_wifi_device(&conn, iface).await {
+                Ok(Some(d)) => d,
+                Ok(None) => return Err(Error::NotFound(format!("Wi-Fi interface {iface}"))),
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            let activate = |profile: OwnedObjectPath| {
+                let conn = conn.clone();
+                let device = device.path.clone();
+                async move {
+                    let nm = proxy_at!(NetworkManagerProxy, &conn, NM_PATH).await?;
+                    nm.activate_connection(&profile, &device, &no_object())
+                        .await
+                }
+            };
+            // The profile written last, without listing all profiles.
+            if let Some(known) = self.applied(iface) {
+                match activate(known.path).await {
+                    Ok(_) => return Ok(()),
+                    // Deleted behind our back: look it up below.
+                    Err(e) if is_gone(&e) => self.forget_ap(iface),
+                    Err(e) => {
+                        self.forget_ap(iface);
+                        return Err(self.map_err(e).await);
+                    }
+                }
+            }
+            let profile = match hotspot_profiles(&conn, iface).await {
+                Ok(found) => found.into_iter().next().map(|(path, _)| path),
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            let Some(profile) = profile else {
+                return Err(Error::NotFound(format!("hotspot profile of {iface}")));
+            };
+            match activate(profile).await {
+                Ok(_) => Ok(()),
+                Err(e) => Err(self.map_err(e).await),
+            }
+        }
+
+        /// Deactivates our profile on `iface` if it is up (or coming up),
+        /// then waits (bounded) until it is down, so the caller may relax
+        /// the firewall afterwards. Anything else on the interface is left
+        /// alone.
+        pub(crate) async fn deactivate_ap(&self, iface: &str) -> Result<()> {
+            let conn = self.connection().await?;
+            let active = match ap_active(&conn, iface).await {
+                Ok(a) => a,
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            let Some((ac_path, state)) = active else {
+                return Ok(());
+            };
+            if state <= active_state::ACTIVATED {
+                let result = async {
+                    let nm = proxy_at!(NetworkManagerProxy, &conn, NM_PATH).await?;
+                    nm.deactivate_connection(&ac_path).await
+                }
+                .await;
+                match result {
+                    Ok(()) => {}
+                    Err(zbus::Error::MethodError(name, _, _))
+                        if name.as_str() == ERR_CONNECTION_NOT_ACTIVE => {}
+                    Err(e) if is_gone(&e) => {}
+                    Err(e) => return Err(self.map_err(e).await),
+                }
+            }
+            // Poll only the known active connection: it is down once it is
+            // gone or deactivated.
+            let ac = match proxy_at!(ActiveConnectionProxy, &conn, ac_path).await {
+                Ok(p) => p,
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            let deadline = tokio::time::Instant::now() + DEACTIVATE_WAIT;
+            loop {
+                match ac.state().await {
+                    Ok(s) if s >= active_state::DEACTIVATED => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) if is_gone(&e) => return Ok(()),
+                    Err(e) => return Err(self.map_err(e).await),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::Command(format!(
+                        "hotspot on {iface} did not stop in time"
+                    )));
+                }
+                tokio::time::sleep(DEACTIVATE_POLL).await;
+            }
+        }
+
+        /// Deletes every hotspot profile of `iface`. Idempotent.
+        pub(crate) async fn delete_ap_profile(&self, iface: &str) -> Result<()> {
+            self.forget_ap(iface);
+            let conn = self.connection().await?;
+            let found = match hotspot_profiles(&conn, iface).await {
+                Ok(f) => f,
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            for (path, _) in found {
+                let deleted = async {
+                    proxy_at!(SettingsConnectionProxy, &conn, path)
+                        .await?
+                        .delete()
+                        .await
+                }
+                .await;
+                match deleted {
+                    Ok(()) => {}
+                    Err(e) if is_gone(&e) => {}
+                    Err(e) => return Err(self.map_err(e).await),
+                }
+            }
+            Ok(())
+        }
+
+        /// The [`LinkState`] of our profile on `iface` (`Off` when the
+        /// interface is absent or something else is active on it).
+        pub(crate) async fn ap_state(&self, iface: &str) -> Result<LinkState> {
+            let conn = self.connection().await?;
+            match ap_active(&conn, iface).await {
+                Ok(Some((_, state))) => Ok(ap_link_state(state)),
+                Ok(None) => Ok(LinkState::Off),
+                Err(e) => Err(self.map_err(e).await),
+            }
         }
     }
 

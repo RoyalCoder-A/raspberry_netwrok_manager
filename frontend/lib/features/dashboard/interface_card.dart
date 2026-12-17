@@ -18,6 +18,12 @@ import '../wifi/network_picker_controller.dart';
 /// A free interface shows a Free badge, "Reserved for later use", a **Use
 /// again** button and **Change network**. Otherwise a **Free** action shows
 /// when [onFree] is given.
+///
+/// A free interface also shows [hotspot] (the hotspot panel), as does one
+/// whose hotspot is enabled even if it isn't free (e.g. the Pi lost its
+/// free list), so it can still be turned off. While its
+/// hotspot is on ([hotspotOn]), Use again, Change network and Free are
+/// disabled with the hint "Turn off the hotspot first".
 class InterfaceCard extends StatelessWidget {
   const InterfaceCard({
     super.key,
@@ -27,6 +33,8 @@ class InterfaceCard extends StatelessWidget {
     this.onUseAgain,
     this.enabled = true,
     this.working = false,
+    this.hotspot,
+    this.hotspotOn = false,
   });
 
   final NetInterface iface;
@@ -46,6 +54,14 @@ class InterfaceCard extends StatelessWidget {
   /// A free or unfree runs on this interface.
   final bool working;
 
+  /// The hotspot panel, shown on free cards, and on any card whose hotspot
+  /// is on ([hotspotOn]) so it can always be turned off.
+  final Widget? hotspot;
+
+  /// The hotspot on this interface is enabled: the interface must stay
+  /// free, so the actions that would use or free it are disabled.
+  final bool hotspotOn;
+
   @override
   Widget build(BuildContext context) {
     final p = KeelPalette.of(context);
@@ -56,7 +72,8 @@ class InterfaceCard extends StatelessWidget {
         : interfaceStateBadge(i.state);
     final op = i.operation;
     final busy = op?.isConnecting ?? false;
-    final canPick = onPick != null && !busy && enabled;
+    final canPick = onPick != null && !busy && enabled && !hotspotOn;
+    final hotspot = this.hotspot;
     final connected = i.isConnected;
     final onFree = this.onFree;
     final onUseAgain = this.onUseAgain;
@@ -144,6 +161,18 @@ class InterfaceCard extends StatelessWidget {
               label: free ? 'Bringing ${i.name} back…' : 'Freeing ${i.name}…',
             ),
           ],
+          if ((free || hotspotOn) && hotspot != null) ...[
+            const SizedBox(height: KeelSpace.s3),
+            Divider(height: KeelSpace.s4, color: p.line),
+            hotspot,
+          ],
+          if (hotspotOn) ...[
+            const SizedBox(height: KeelSpace.s3),
+            Text(
+              'Turn off the hotspot first',
+              style: KeelText.bodySm.copyWith(color: p.inkMuted),
+            ),
+          ],
           const SizedBox(height: KeelSpace.s4),
           Wrap(
             spacing: KeelSpace.s2,
@@ -152,7 +181,9 @@ class InterfaceCard extends StatelessWidget {
               if (free)
                 FilledButton(
                   style: KeelButtonSize.small,
-                  onPressed: enabled && onUseAgain != null ? onUseAgain : null,
+                  onPressed: enabled && !hotspotOn && onUseAgain != null
+                      ? onUseAgain
+                      : null,
                   child: Text(
                     'Use again',
                     semanticsLabel: 'Use ${i.name} again',
@@ -162,7 +193,7 @@ class InterfaceCard extends StatelessWidget {
               if (!free && onFree != null)
                 TextButton(
                   style: KeelButtonSize.small,
-                  onPressed: enabled && !busy ? onFree : null,
+                  onPressed: enabled && !busy && !hotspotOn ? onFree : null,
                   child: Text('Free', semanticsLabel: 'Free ${i.name}'),
                 ),
             ],

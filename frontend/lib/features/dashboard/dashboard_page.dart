@@ -6,6 +6,8 @@ import '../../design_system/design_system.dart';
 import '../../models/network.dart';
 import '../../models/pi.dart';
 import '../../net/phone_wifi.dart';
+import '../hotspot/hotspot_controller.dart';
+import '../hotspot/hotspot_panel.dart';
 import '../vpn/vpn_controller.dart';
 import '../vpn/vpn_section.dart';
 import '../wifi/network_picker_page.dart';
@@ -70,6 +72,12 @@ class _DashboardPageState extends State<DashboardPage> {
     refreshToken: _controller.refreshApiToken,
   );
 
+  /// Hotspots on free Wi-Fi interfaces, over HTTP only (like the VPNs).
+  late final HotspotController _hotspot = HotspotController(
+    client: () => _controller.apiClient,
+    refreshToken: _controller.refreshApiToken,
+  );
+
   bool _pinOpen = false;
   bool _pickerOpen = false;
 
@@ -84,6 +92,7 @@ class _DashboardPageState extends State<DashboardPage> {
   void dispose() {
     _controller.removeListener(_onChanged);
     _vpn.dispose();
+    _hotspot.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -94,6 +103,7 @@ class _DashboardPageState extends State<DashboardPage> {
     // Loads VPNs once the HTTP client is there (or a new one), drops them
     // when the dashboard falls back to BLE.
     _vpn.sync();
+    _hotspot.sync();
     if (c.phase == DashboardPhase.needsPin) {
       // Not over the picker: the dialog's Cancel would pop the picker
       // instead of the dashboard. Asked once the picker closes.
@@ -157,17 +167,25 @@ class _DashboardPageState extends State<DashboardPage> {
           FreeDialog(iface: iface.name, carriesAppIp: c.carriesAppIp(iface)),
     );
     if (confirmed != true || !mounted) return;
-    _showError(await c.free(iface.name));
+    await _afterFreeChange(c.free(iface.name));
   }
 
-  Future<void> _unfree(String iface) async {
-    _showError(await _controller.unfree(iface));
-  }
+  Future<void> _unfree(String iface) =>
+      _afterFreeChange(_controller.unfree(iface));
 
-  /// Reloads the dashboard and, over HTTP, the VPNs.
+  /// Reloads the dashboard and, over HTTP, the VPNs and hotspots.
   Future<void> _refresh() async {
     await _controller.refresh();
-    if (mounted) await _vpn.load();
+    if (mounted) await Future.wait([_vpn.load(), _hotspot.load()]);
+  }
+
+  /// Frees or unfrees [iface], then reloads the hotspots (their `state`
+  /// depends on the interface).
+  Future<void> _afterFreeChange(Future<String?> change) async {
+    final error = await change;
+    if (!mounted) return;
+    _showError(error);
+    await _hotspot.load();
   }
 
   void _showError(String? error) {
@@ -180,7 +198,8 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: _controller,
+      // The hotspots decide which card actions are disabled.
+      listenable: Listenable.merge([_controller, _hotspot]),
       builder: (context, _) {
         final c = _controller;
         final status = c.status;
@@ -290,15 +309,7 @@ class _DashboardPageState extends State<DashboardPage> {
       else
         for (final (n, i) in wifi.indexed) ...[
           if (n > 0) const SizedBox(height: KeelSpace.s3),
-          InterfaceCard(
-            key: ValueKey('iface-${i.name}'),
-            iface: i,
-            onPick: () => _openPicker(i.name),
-            onFree: _controller.canFree(i) ? () => _free(i) : null,
-            onUseAgain: i.free ? () => _unfree(i.name) : null,
-            enabled: _controller.freeingIface == null,
-            working: _controller.freeingIface == i.name,
-          ),
+          _card(i),
         ],
       if (ethernet.isNotEmpty) ...[
         const KeelOverline('Ethernet'),
@@ -310,6 +321,30 @@ class _DashboardPageState extends State<DashboardPage> {
         ),
       ],
     ];
+  }
+
+  Widget _card(NetInterface i) {
+    final c = _controller;
+    final enabled = c.freeingIface == null;
+    // The backend keeps a hotspot interface free and answers 409 to Use
+    // again / connect / Free; the card disables them up front.
+    final hotspotOn = _hotspot.isEnabled(i.name);
+    return InterfaceCard(
+      key: ValueKey('iface-${i.name}'),
+      iface: i,
+      onPick: () => _openPicker(i.name),
+      onFree: c.canFree(i) ? () => _free(i) : null,
+      onUseAgain: i.free ? () => _unfree(i.name) : null,
+      enabled: enabled,
+      working: c.freeingIface == i.name,
+      hotspotOn: hotspotOn,
+      // Only free Wi-Fi interfaces offer a hotspot. An enabled one shows
+      // anyway (e.g. the Pi lost its free list), so it can be turned off:
+      // its buttons above are disabled until then.
+      hotspot: (i.free || hotspotOn) && i.kind == InterfaceKind.wifi
+          ? HotspotPanel(controller: _hotspot, iface: i.name, enabled: enabled)
+          : null,
+    );
   }
 }
 

@@ -54,6 +54,10 @@ fn iface_rank(iface: &str) -> u8 {
 /// Picks the single best private IPv4 from `(interface, address)` candidates.
 ///
 /// - Only RFC1918 addresses are considered.
+/// - Interfaces in `exclude` are never used, not even as `prefer_iface`.
+///   These are the interfaces running a hotspot: their address is the
+///   hotspot gateway (`10.42.k.1`), which the phone can't reach over its
+///   uplink.
 /// - If `prefer_iface` is set, only that interface is used (it is honored even
 ///   if its name looks virtual, because it was configured explicitly).
 /// - Otherwise virtual interfaces (`lo`, `docker*`, `br-*`, `veth*`, `virbr*`)
@@ -62,10 +66,12 @@ fn iface_rank(iface: &str) -> u8 {
 pub fn select_ip(
     candidates: &[(String, Ipv4Addr)],
     prefer_iface: Option<&str>,
+    exclude: &[String],
 ) -> Option<Ipv4Addr> {
     candidates
         .iter()
         .filter(|(_, ip)| is_rfc1918(*ip))
+        .filter(|(iface, _)| !exclude.contains(iface))
         .filter(|(iface, _)| match prefer_iface {
             Some(pref) => iface == pref,
             None => !is_virtual(iface),
@@ -79,19 +85,26 @@ pub fn select_ip(
 /// Current info for the server bound to `bind_addr`.
 ///
 /// If `bind_addr` is a specific (non-unspecified) IPv4, it is reported as is.
-/// Otherwise the host's interfaces are enumerated and [`select_ip`] is used.
-pub fn current_net_info(bind_addr: SocketAddr, prefer_iface: Option<&str>) -> NetInfo {
-    net_info_with(bind_addr, prefer_iface, ipv4_candidates)
+/// Otherwise the host's interfaces are enumerated and [`select_ip`] is used,
+/// skipping the interfaces in `exclude` (those with a hotspot enabled, see
+/// [`crate::wifi::WifiService::hotspot_ifaces`]).
+pub fn current_net_info(
+    bind_addr: SocketAddr,
+    prefer_iface: Option<&str>,
+    exclude: &[String],
+) -> NetInfo {
+    net_info_with(bind_addr, prefer_iface, exclude, ipv4_candidates)
 }
 
 fn net_info_with(
     bind_addr: SocketAddr,
     prefer_iface: Option<&str>,
+    exclude: &[String],
     candidates: impl FnOnce() -> Vec<(String, Ipv4Addr)>,
 ) -> NetInfo {
     let ip = match bind_addr.ip() {
         IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
-        _ => select_ip(&candidates(), prefer_iface),
+        _ => select_ip(&candidates(), prefer_iface, exclude),
     };
     NetInfo {
         ip,

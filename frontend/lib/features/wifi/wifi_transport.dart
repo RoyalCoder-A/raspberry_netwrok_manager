@@ -7,8 +7,9 @@ enum WifiTransportErrorKind {
   /// A connect is already running on that interface.
   busy,
 
-  /// The interface can't be freed: no other Wi-Fi/Ethernet interface is
-  /// connected.
+  /// The request breaks a rule on the Pi: free with no other Wi-Fi/Ethernet
+  /// interface connected, or connect / free / unfree while a hotspot runs
+  /// on the interface (`hotspot is on`; only HTTP carries that message).
   conflict,
 
   /// The Pi can't be reached over this transport (HTTP timeout or socket
