@@ -34,3 +34,10 @@ Fixes applied before round 2: R1 (WP1 dns_out only while the target is up; WP3 n
 | O2 | minor | routing/mod.rs, net/routing.rs | sysctl rerun every 30 s | FIXED (round 2) |
 No new findings.
 Verdicts: reviewer=PASS, verifier=PASS, optimizer=PASS
+
+## Post-deploy fix (round 3)
+| ID | Sev | Location | Issue | Status |
+|----|-----|----------|-------|--------|
+| D1 | blocker | core/routing/render.rs | On the Pi, nft 1.1.3 rejects `chain fwd` (a keyword), so routes never load. Fix: chains renamed to `rt_*`. Loading verified with nft 1.1.3 and iproute2 6.15 in Docker | FIXED |
+| D2 | minor | core/routing/mod.rs | The error text alternated between two forms, so the log dedupe failed. Fix: the original error is stored and returned unchanged | FIXED |
+Verdict: reviewer=PASS (round 3)

@@ -17,7 +17,7 @@ pub mod wifi;
 use serde::Serialize;
 
 /// Errors produced by the domain layer.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("not found: {0}")]
     NotFound(String),

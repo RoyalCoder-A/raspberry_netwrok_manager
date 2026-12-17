@@ -177,12 +177,17 @@ struct Applied {
     ip: Option<String>,
     forwarding: bool,
     /// Text and error of the last failed nft / ip load. The same text is
-    /// only retried on `force` (cleared on success).
-    failed_nft: Option<(String, String)>,
-    failed_ip: Option<(String, String)>,
+    /// only retried on `force` (cleared on success). A held-back retry
+    /// returns exactly this error again, so callers can deduplicate logs.
+    failed_nft: Option<(String, Error)>,
+    failed_ip: Option<(String, Error)>,
     /// Error of the last failed `sysctl`; only retried on `force`.
-    failed_forwarding: Option<String>,
+    failed_forwarding: Option<Error>,
 }
+
+/// Appended to the status detail of routes whose rules failed to load (not
+/// to the returned error, which stays identical between retries).
+const RETRY_NOTE: &str = "retried when the routes change or on the next full refresh";
 
 /// Whether a file must be loaded: its text differs from what is loaded and
 /// it isn't the text whose load just failed (that is only retried on
@@ -190,11 +195,11 @@ struct Applied {
 /// error of a failed text that is not retried now.
 fn file_due(
     applied: Option<&str>,
-    failed: Option<&(String, String)>,
+    failed: Option<&(String, Error)>,
     text: &str,
     force: bool,
     any_enabled: bool,
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<bool, Error> {
     let changed = applied != Some(text);
     match failed {
         Some((t, e)) if changed && t == text && !force => Err(e.clone()),
@@ -337,10 +342,12 @@ impl RouteService {
     ///    says it was changed), `nft` (if its text differs from what is
     ///    loaded, or `force` with ≥1 enabled route), then `ip` (same rule).
     ///    The first failure stops the sequence. A failed text (or a failed
-    ///    `sysctl`) is not retried by a non-forced call: it reports the
-    ///    earlier error again until the rendering changes or `force` is set.
+    ///    `sysctl`) is not retried by a non-forced call: it returns exactly
+    ///    the earlier error again (same text, so callers can deduplicate
+    ///    logs) until the rendering changes or `force` is set.
     /// 4. Record the per-route status (a failed load turns every rendered
-    ///    route into `error` with the load error as detail).
+    ///    route into `error` with the load error plus a retry note as
+    ///    detail).
     ///
     /// Without the tools nothing is loaded; that is an error only while a
     /// route is enabled. Calls are serialized; no std mutex is held across
@@ -361,14 +368,19 @@ impl RouteService {
         let routes = lock(&self.store).routes();
         let out = render(&routes, &snap);
 
-        let result = self.load(&mut applied, &out, force).await;
+        let (result, load_failed) = self.load(&mut applied, &out, force).await;
         drop(applied);
 
         let mut statuses = out.statuses;
         if let Err(e) = &result {
+            let detail = if load_failed {
+                format!("{e} ({RETRY_NOTE})")
+            } else {
+                e.to_string()
+            };
             for s in statuses.iter_mut().filter(|s| s.rendered) {
                 s.status = RouteStatus::Error;
-                s.detail = Some(e.to_string());
+                s.detail = Some(detail.clone());
             }
         }
         if let Some(e) = gateway_err {
@@ -389,17 +401,28 @@ impl RouteService {
 
     // -- helpers ------------------------------------------------------------
 
+    /// Runs the due loads. Returns the result and whether it failed in (or
+    /// was held back after) a backend load step, as opposed to a missing
+    /// tool or a file write.
     async fn load(
         &self,
         applied: &mut Applied,
         out: &render::RenderOutput,
         force: bool,
-    ) -> Result<()> {
-        let not_retried = |e: String| {
-            Err(Error::Command(format!(
-                "{e} (retried when the routes change or on the next full refresh)"
-            )))
-        };
+    ) -> (Result<()>, bool) {
+        match self.load_inner(applied, out, force).await {
+            Ok(()) => (Ok(()), false),
+            Err((e, load_failed)) => (Err(e), load_failed),
+        }
+    }
+
+    async fn load_inner(
+        &self,
+        applied: &mut Applied,
+        out: &render::RenderOutput,
+        force: bool,
+    ) -> std::result::Result<(), (Error, bool)> {
+        let not_retried = |e: Error| Err((e, true));
         let nft_due = match file_due(
             applied.nft.as_deref(),
             applied.failed_nft.as_ref(),
@@ -437,9 +460,12 @@ impl RouteService {
         }
         if !self.backend.tools_available() {
             return if out.any_enabled {
-                Err(Error::Unavailable(format!(
-                    "{IP_PATH}, {NFT_PATH} or {SYSCTL_PATH} is not installed"
-                )))
+                Err((
+                    Error::Unavailable(format!(
+                        "{IP_PATH}, {NFT_PATH} or {SYSCTL_PATH} is not installed"
+                    )),
+                    false,
+                ))
             } else {
                 Ok(())
             };
@@ -447,17 +473,20 @@ impl RouteService {
 
         let (nft_path, ip_path) = {
             let mut store = lock(&self.store);
+            let write = |store: &mut RouteStore, which, text: &str| {
+                store.write_rendered(which, text).map_err(|e| (e, false))
+            };
             (
-                store.write_rendered(Rendered::Nft, &out.nft)?,
-                store.write_rendered(Rendered::Ip, &out.ip)?,
+                write(&mut store, Rendered::Nft, &out.nft)?,
+                write(&mut store, Rendered::Ip, &out.ip)?,
             )
         };
 
         if sysctl_due {
             applied.forwarding = false;
             if let Err(e) = self.backend.enable_forwarding().await {
-                applied.failed_forwarding = Some(e.to_string());
-                return Err(e);
+                applied.failed_forwarding = Some(e.clone());
+                return Err((e, true));
             }
             applied.forwarding = true;
             applied.failed_forwarding = None;
@@ -465,8 +494,8 @@ impl RouteService {
         if nft_due {
             applied.nft = None;
             if let Err(e) = self.backend.apply_nft(&nft_path).await {
-                applied.failed_nft = Some((out.nft.clone(), e.to_string()));
-                return Err(e);
+                applied.failed_nft = Some((out.nft.clone(), e.clone()));
+                return Err((e, true));
             }
             applied.nft = Some(out.nft.clone());
             applied.failed_nft = None;
@@ -483,8 +512,8 @@ impl RouteService {
             Ok(_) if ip_due => {
                 applied.ip = None;
                 if let Err(e) = self.backend.apply_ip(&ip_path).await {
-                    applied.failed_ip = Some((out.ip.clone(), e.to_string()));
-                    return Err(e);
+                    applied.failed_ip = Some((out.ip.clone(), e.clone()));
+                    return Err((e, true));
                 }
                 applied.ip = Some(out.ip.clone());
                 applied.failed_ip = None;

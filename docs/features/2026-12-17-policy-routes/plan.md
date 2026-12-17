@@ -40,28 +40,28 @@ All matching is done in nftables, and the routing itself through fwmark-based po
   - When `kill_switch` is on: also `unreachable default metric 4294967295`, so the lookup never falls through to the main table.
   - When the target is down and the kill switch is off, the table stays empty and the lookup falls through to `main`.
 - **nftables table `ip rpi_netmgr_routes`** (fully replaced on each load, like the hotspot table):
-  - `chain dns_pre` (nat prerouting, priority -100): for each hotspot source of a route with Internet + `dns`, in route order:
+  - `chain rt_dns_pre` (nat prerouting, priority -100): for each hotspot source of a route with Internet + `dns`, in route order:
     `iifname "<hs>" ip saddr <subnet> ip daddr <gw> meta l4proto {udp,tcp} th dport 53 dnat to <dns>`.
-  - `chain dns_out` (nat output, priority -100): for This Pi routes with Internet + `dns`:
+  - `chain rt_dns_out` (nat output, priority -100): for This Pi routes with Internet + `dns`:
     `meta mark & 0xff00 != 0x5300 ip daddr != 127.0.0.0/8 meta l4proto {udp,tcp} th dport 53 dnat to <dns>` (first route only).
-  - `chain mark_pre` (filter prerouting, priority -90, which is after DNAT) and `chain mark_out` (type route output, priority -90):
-    - These first skip packets that must never be matched: `ct direction reply return`, `fib daddr type local return`, and in `mark_out` also `meta mark 0x5300 return` (OpenVPN's own packets).
+  - `chain rt_mark_pre` (filter prerouting, priority -90, which is after DNAT) and `chain rt_mark_out` (type route output, priority -90):
+    - These first skip packets that must never be matched: `ct direction reply return`, `fib daddr type local return`, and in `rt_mark_out` also `meta mark 0x5300 return` (OpenVPN's own packets).
     - Then each enabled route in order, as `<src match> <dst match> <verdict>`:
       - The verdict is `meta mark set 0x52NN ct mark set 0x5252 return`, or `drop` for Block routes.
-      - `mark_pre` gets the forwarded sources; `mark_out` gets the This Pi sources.
+      - `rt_mark_pre` gets the forwarded sources; `rt_mark_out` gets the This Pi sources.
       - Source matches:
         - `iifname "<hs>" ip saddr 10.42.k.0/24` for a hotspot.
         - `iifname "<iface>" ip saddr <subnet>` for a local network.
         - `ip saddr <cidr>` for a custom CIDR.
-        - no source match for This Pi (`mark_out` only).
+        - no source match for This Pi (`rt_mark_out` only).
       - Destination matches:
         - `ip daddr != { <connected subnets>, 127.0.0.0/8 }` for Internet.
         - `ip daddr <subnet>` for a local network or hotspot destination.
         - `ip daddr <cidr>` for a custom CIDR.
       - Sources or destinations that can't be resolved right now are left out. If nothing is left, the route renders no rule, and its status is `waiting` or `error`.
-  - `chain fwd` (filter forward, priority -160): `meta mark & 0xff00 == 0x5200 ct mark set 0x5252 accept`.
-  - `chain post` (nat postrouting, priority 100): `meta mark & 0xff00 == 0x5200 oifname != "lo" masquerade`.
-  - `chain guard` (filter postrouting, priority 0): for each kill-switch route, `meta mark 0x52NN oifname != "<target dev>" drop`. This is the real kill switch; it doesn't depend on route timing.
+  - `chain rt_forward` (filter forward, priority -160): `meta mark & 0xff00 == 0x5200 ct mark set 0x5252 accept`.
+  - `chain rt_postnat` (nat postrouting, priority 100): `meta mark & 0xff00 == 0x5200 oifname != "lo" masquerade`.
+  - `chain rt_guard` (filter postrouting, priority 0): for each kill-switch route, `meta mark 0x52NN oifname != "<target dev>" drop`. This is the real kill switch; it doesn't depend on route timing.
 - **Hotspot firewall change:** the forward drops become `iifname {…} ct mark != 0x5252 drop` and `oifname {…} ct mark != 0x5252 drop`. Hotspot isolation stays the default, and only flows a route allowed get through (replies included, via the conntrack mark).
 - **OpenVPN tail change:** the server-owned tail gets `mark 0x5300` (constant `VPN_SOCKET_MARK`). At startup, `openvpn.conf` is regenerated for every stored config, so existing configs get the new tail too. Running tunnels pick it up at their next restart; this is documented.
 - **sysctl:** while at least one route is enabled, `net.ipv4.ip_forward=1` and `net.ipv4.conf.all.rp_filter=2` (loose) are set. They are never turned off, because NetworkManager's shared mode also needs forwarding.
@@ -166,7 +166,7 @@ The responses of create, update, enable, disable and reorder come after the imme
   - [ ] AC1.1 Validation follows the "Data model" rules exactly (limits, CIDR normalization, `/0` rejected, `this_pi` not mixed with other sources, `dns` rules, unique names, 32 max, lowest free id).
   - [ ] AC1.2 The rendered nft ruleset has the chains, priorities and order described: skip rules first, routes in list order, first match wins via `return`, Block routes as `drop`, the kill-switch guard, masquerade and forward accept. The Internet destination excludes all connected subnets and 127/8. Unresolvable parts are left out.
   - [ ] AC1.3 The rendered ip batch deletes all owned priorities and tables first, then adds one fwmark rule per active VPN/interface route and the table contents described, including `unreachable` when the kill switch is on.
-  - [ ] AC1.4 DNS DNAT is rendered only for routes with the Internet destination and `dns` set: hotspot sources in `dns_pre`, This Pi in `dns_out`, skipping OpenVPN's mark.
+  - [ ] AC1.4 DNS DNAT is rendered only for routes with the Internet destination and `dns` set: hotspot sources in `rt_dns_pre`, This Pi in `rt_dns_out`, skipping OpenVPN's mark.
   - [ ] AC1.5 The hotspot forward drops exempt `ct mark 0x5252`. The OpenVPN tail contains `mark 0x5300`. Stored configs' `openvpn.conf` files are regenerated at load, and everything else in VPN and hotspot behaves as before.
   - [ ] AC1.6 Reconcile loads files only when they changed (or when forced), in the order sysctl, nft, ip (sysctl only with ≥1 enabled route). It computes the per-route status and detail and serializes loads. No std mutex is held across `.await`.
   - [ ] AC1.7 No user string reaches a rendered file without being parsed first. `cargo fmt --check && cargo clippy --all-targets -- -D warnings` is clean.
@@ -208,7 +208,7 @@ The responses of create, update, enable, disable and reorder come after the imme
 
 ## Risks / notes
 - **Not testable off-device.** The nft and ip semantics (priorities, `type route` reroute, DNAT before marking, the conntrack mark crossing tables, NetworkManager's shared-mode nft rules) must be checked with the README checklist on a Pi.
-- **ip batch re-apply:** routes are deleted and re-added in one batch. The gap is tiny, and the nft `guard` chain still enforces the kill switch during it.
+- **ip batch re-apply:** routes are deleted and re-added in one batch. The gap is tiny, and the nft `rt_guard` chain still enforces the kill switch during it.
 - **Tunnel start lag:** a newly connected tunnel is used within about 5 s. Until then, kill-switch traffic is dropped.
 - **This Pi routes** can cut off the Pi's internet (Block, or a kill switch with the VPN down). Replies to incoming connections and LAN/hotspot traffic stay unaffected. The app warns about this.
 - **OpenVPN `mark`:** it needs the tunnel to restart once after the upgrade. Configs with `user nobody` still work, because the socket mark is set before privileges drop.

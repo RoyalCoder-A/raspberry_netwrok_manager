@@ -29,12 +29,12 @@
 //! ([`crate::routing`]) allows it *now*:
 //! - original-direction packets need a current route packet mark
 //!   (`mark & `[`MARK_MASK`]` == `[`MARK_BASE`], set in the routes table's
-//!   `mark_pre` chain at prerouting; the packet mark stays on the packet
+//!   `rt_mark_pre` chain at prerouting; the packet mark stays on the packet
 //!   through the forward hook). A flow whose route was deleted, disabled or
 //!   changed is no longer marked and is dropped from its next packet on.
 //! - reply-direction packets need the conntrack mark [`CT_MARK`]
-//!   (`0x5252`), which the routes table sets on the flow (in `mark_pre` and
-//!   its `fwd` chain) when an original packet is marked. Replies only exist
+//!   (`0x5252`), which the routes table sets on the flow (in `rt_mark_pre` and
+//!   its `rt_forward` chain) when an original packet is marked. Replies only exist
 //!   for flows whose original packets passed.
 //!
 //! Packets without conntrack (untracked or invalid) match neither `return`

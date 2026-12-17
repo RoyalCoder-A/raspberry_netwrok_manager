@@ -17,8 +17,8 @@ A Pi's dashboard has a **Routes** section. It holds an ordered list of routes, w
   - `render.rs`: pure nft and `ip -batch` rendering.
   - `mod.rs`: `RouteService`, reconcile, per-route status.
 - **Mechanism:** nft table `ip rpi_netmgr_routes`.
-  - DNS DNAT runs first, then matching in `mark_pre` / `mark_out`. Each route sets fwmark `0x52NN` and ct mark `0x5252`, or drops for Block.
-  - Then masquerade, plus a `guard` chain that enforces the kill switch.
+  - DNS DNAT runs first, then matching in `rt_mark_pre` / `rt_mark_out`. Each route sets fwmark `0x52NN` and ct mark `0x5252`, or drops for Block.
+  - Then masquerade, plus an `rt_guard` chain that enforces the kill switch.
   - ip rules `fwmark 0x52NN lookup 10NN` (priority 10000+position) point to per-route tables, with `unreachable default` when the kill switch is on.
   - Traffic to the Pi itself, replies to incoming connections and OpenVPN's own packets (socket mark `0x5300`) are never matched.
   - Internet excludes the Pi's connected subnets, 127/8, multicast and broadcast.
