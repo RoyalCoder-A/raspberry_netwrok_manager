@@ -14,10 +14,12 @@
 //! - Default gateways: at most [`PROC_NET_ROUTE_MAX_BYTES`] of
 //!   [`PROC_NET_ROUTE`], read on a blocking task and parsed by core's
 //!   [`parse_proc_net_route`]. A missing file means no gateways.
-//! - Forwarding check: [`PROC_IP_FORWARD`] and [`PROC_RP_FILTER_ALL`] (a few
-//!   bytes each), read on a blocking task and judged by core's
-//!   [`forwarding_values_ok`]; a read error is returned (core treats it as
-//!   "not enabled").
+//! - Forwarding values: [`PROC_IP_FORWARD`] and [`PROC_RP_FILTER_ALL`] (a
+//!   few bytes each), read on a blocking task and parsed by core's
+//!   [`parse_forwarding_values`]; a read or parse error is returned.
+//! - Restoring forwarding: [`SYSCTL_UNIT`] with `[SYSCTL_PATH, -w,
+//!   net.ipv4.ip_forward=<n>, net.ipv4.conf.all.rp_filter=<n>]`, built by
+//!   core's `restore_sysctl_args` from two integers (range-checked there).
 //!
 //! The file reader is plain code that compiles everywhere.
 
@@ -34,7 +36,7 @@ use rpi_netmgr_core::{
     Error, Result,
     routing::{
         IP_PATH, NFT_PATH, PROC_IP_FORWARD, PROC_NET_ROUTE, PROC_NET_ROUTE_MAX_BYTES,
-        PROC_RP_FILTER_ALL, SYSCTL_PATH, forwarding_values_ok, parse_proc_net_route,
+        PROC_RP_FILTER_ALL, SYSCTL_PATH, parse_forwarding_values, parse_proc_net_route,
     },
 };
 
@@ -84,12 +86,13 @@ fn read_sysctl_value(path: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Whether [`PROC_IP_FORWARD`] reads `1` and [`PROC_RP_FILTER_ALL`] reads
-/// `2` (core's [`forwarding_values_ok`]). Blocking.
-pub fn read_forwarding_enabled() -> Result<bool> {
+/// The current `(ip_forward, all.rp_filter)` from [`PROC_IP_FORWARD`] and
+/// [`PROC_RP_FILTER_ALL`] (at most [`SYSCTL_VALUE_MAX_BYTES`] each), parsed
+/// by core's [`parse_forwarding_values`]. Blocking.
+pub fn read_forwarding_values() -> Result<(u8, u8)> {
     let ip_forward = read_sysctl_value(PROC_IP_FORWARD)?;
     let rp_filter = read_sysctl_value(PROC_RP_FILTER_ALL)?;
-    Ok(forwarding_values_ok(&ip_forward, &rp_filter))
+    parse_forwarding_values(&ip_forward, &rp_filter)
 }
 
 #[cfg(target_os = "linux")]
@@ -102,13 +105,13 @@ mod dbus {
         Error, Result,
         routing::{
             BoxFuture, FW_UNIT, IP_ARGS, IP_PATH, IP_UNIT, NFT_ARGS, NFT_PATH, RoutingBackend,
-            SYSCTL_ARGS, SYSCTL_PATH, SYSCTL_UNIT,
+            SYSCTL_ARGS, SYSCTL_PATH, SYSCTL_UNIT, restore_sysctl_args,
         },
     };
     use tokio::sync::Mutex;
 
     use super::{
-        ROUTES_JOB_TIMEOUT, read_default_gateways, read_forwarding_enabled, tools_installed,
+        ROUTES_JOB_TIMEOUT, read_default_gateways, read_forwarding_values, tools_installed,
     };
     use crate::net::systemd::SystemdBackend;
 
@@ -184,11 +187,28 @@ mod dbus {
             })
         }
 
-        fn forwarding_enabled(&self) -> BoxFuture<'_, Result<bool>> {
+        fn read_forwarding(&self) -> BoxFuture<'_, Result<(u8, u8)>> {
             Box::pin(async {
-                tokio::task::spawn_blocking(read_forwarding_enabled)
+                tokio::task::spawn_blocking(read_forwarding_values)
                     .await
                     .map_err(|e| Error::Command(format!("sysctl read task failed: {e}")))?
+            })
+        }
+
+        fn restore_forwarding(&self, ip_forward: u8, rp_filter: u8) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                // Integers rendered by core after a range check; nothing
+                // else reaches the argv.
+                let args = restore_sysctl_args(ip_forward, rp_filter)?;
+                let mut argv = Vec::with_capacity(args.len() + 1);
+                argv.push(SYSCTL_PATH);
+                argv.extend(args.iter().map(String::as_str));
+                self.run(
+                    SYSCTL_UNIT,
+                    "rpi-netmgr routes forwarding restore (sysctl)",
+                    &argv,
+                )
+                .await
             })
         }
 

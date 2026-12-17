@@ -6,7 +6,14 @@
 #
 #   rpi-netmgr-install              install the staged build
 #   rpi-netmgr-install --rollback   point `current` at the previous release
+#   rpi-netmgr-install --uninstall  reset everything the app changed, then
+#                                   remove the service, its files, the
+#                                   sudoers rule, the deploy config and this
+#                                   helper (see do_uninstall)
 #   rpi-netmgr-install --version    print HELPER_VERSION
+#
+# Exit codes: 0 success, 1 error, 2 usage, 3 uninstall finished with errors
+# (every step still ran; the summary lists the failed ones).
 #
 # Security model: this runs as root on behalf of a non-root user. It never
 # takes a path from argv or the environment. The only input location is the
@@ -20,7 +27,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-readonly HELPER_VERSION="3"
+readonly HELPER_VERSION="4"
 
 readonly DEPLOY_CONF=/etc/rpi-netmgr-deploy.conf
 readonly BASE_DIR=/opt/rpi-netmgr
@@ -39,15 +46,30 @@ readonly KEEP_RELEASES=3
 readonly STABLE_SECONDS=5
 readonly START_TIMEOUT=25
 readonly RELEASE_RE='^[0-9]{8}T[0-9]{6}Z(-[0-9]+)?$'
+# Uninstall only.
+readonly HELPER_PATH=/usr/local/sbin/rpi-netmgr-install
+readonly SUDOERS_FILE=/etc/sudoers.d/rpi-netmgr
+readonly STATE_DIR=/var/lib/rpi-netmgr
+readonly STAGING_NAME=rpi-netmgr-staging
+# Upper bound for `rpi-netmgr-server reset --all` (RuntimeMaxSec of its
+# transient unit; the binary stops itself after 170 s).
+readonly RESET_TIMEOUT=180
+readonly RESET_UNIT=rpi-netmgr-uninstall-reset.service
+# Printed by binaries that have the `reset --all` mode (USAGE in
+# crates/server/src/main.rs). Keep in sync.
+readonly RESET_USAGE='usage: rpi-netmgr-server [reset --all]'
+readonly UNINSTALL_FAILED_EXIT=3
 
-log() { printf 'rpi-netmgr-install: %s\n' "$*"; }
+# `|| true`: during --uninstall the SSH session may drop (stdout becomes a
+# broken pipe); logging must never abort the remaining steps.
+log() { printf 'rpi-netmgr-install: %s\n' "$*" || true; }
 die() {
     printf 'rpi-netmgr-install: ERROR: %s\n' "$*" >&2
     exit 1
 }
 
 usage() {
-    printf 'usage: rpi-netmgr-install [--rollback | --version]\n' >&2
+    printf 'usage: rpi-netmgr-install [--rollback | --uninstall | --version]\n' >&2
     exit 2
 }
 
@@ -380,6 +402,215 @@ do_rollback() {
     exit 1
 }
 
+# --- uninstall ----------------------------------------------------------------
+
+# Every uninstall step runs; a failed step is recorded, never fatal.
+UNINSTALL_FAILURES=0
+UNINSTALL_SUMMARY=()
+
+step_ok() {
+    log "ok: $1"
+    UNINSTALL_SUMMARY+=("ok      $1")
+}
+step_warn() {
+    log "warning: $1"
+    UNINSTALL_SUMMARY+=("warning $1")
+}
+step_failed() {
+    log "FAILED: $1"
+    UNINSTALL_SUMMARY+=("FAILED  $1")
+    UNINSTALL_FAILURES=$((UNINSTALL_FAILURES + 1))
+}
+
+# Succeeds if the service is no longer active afterwards.
+uninstall_stop_service() {
+    log "step: stop ${UNIT_NAME}"
+    if [[ -e "${UNIT_DEST}" || -L "${UNIT_DEST}" ]] || systemctl is-active --quiet "${UNIT_NAME}"; then
+        systemctl stop "${UNIT_NAME}" 9>&- || log "systemctl stop ${UNIT_NAME} returned an error"
+    fi
+    if systemctl is-active --quiet "${UNIT_NAME}"; then
+        step_failed "stop ${UNIT_NAME} (still active)"
+        return 1
+    fi
+    step_ok "stop ${UNIT_NAME}"
+}
+
+# Succeeds if binary $1 has the `reset --all` mode (an older binary ignores
+# the arguments and starts the full server; it must never run here).
+supports_reset() {
+    local bin="$1"
+    [[ -f "${bin}" && ! -L "${bin}" && -x "${bin}" ]] || return 1
+    grep -aqF -- "${RESET_USAGE}" "${bin}"
+}
+
+# Prints the binary to reset with: the current release's if it has the reset
+# mode, else the newest release's that does. Fails if none has it.
+reset_binary() {
+    local cur r
+    cur="$(current_release)"
+    if [[ -n "${cur}" ]] && supports_reset "${RELEASES_DIR}/${cur}/${BIN_NAME}"; then
+        printf '%s\n' "${RELEASES_DIR}/${cur}/${BIN_NAME}"
+        return 0
+    fi
+    while IFS= read -r r; do
+        if supports_reset "${RELEASES_DIR}/${r}/${BIN_NAME}"; then
+            log "the current release has no reset mode; using release ${r}" >&2
+            printf '%s\n' "${RELEASES_DIR}/${r}/${BIN_NAME}"
+            return 0
+        fi
+    done < <(list_releases | sort -r)
+    return 1
+}
+
+# Runs `rpi-netmgr-server reset --all` as a transient systemd service with
+# the service's own EnvironmentFile, so the env file is parsed exactly as
+# systemd parses it for rpi-netmgr.service (never by this shell).
+# $1 = yes if the service is stopped (the reset must not race the server).
+uninstall_reset() {
+    local stopped="$1" bin what="reset (${BIN_NAME} reset --all)"
+    log "step: ${what}, timeout ${RESET_TIMEOUT}s"
+    if [[ "${stopped}" != yes ]]; then
+        step_failed "${what}: skipped, ${UNIT_NAME} is still running"
+        return 0
+    fi
+    if ! bin="$(reset_binary)"; then
+        step_failed "${what}: binary has no reset mode; nothing was reset"
+        return 0
+    fi
+    log "running ${bin} reset --all as ${RESET_UNIT}"
+    # A leftover unit of an earlier, interrupted uninstall would block the name.
+    systemctl stop "${RESET_UNIT}" 9>&- 2>/dev/null || true
+    systemctl reset-failed "${RESET_UNIT}" 9>&- 2>/dev/null || true
+
+    # --pipe hands our stdout/stderr to the service; systemd-run waits and
+    # exits with the service's exit status (not --quiet: on failure it prints
+    # the unit's result, e.g. "timeout"). RuntimeMaxSec bounds the service;
+    # the outer `timeout` is only a safety net for systemd-run itself (the
+    # leftover-unit step stops the unit if that ever fires). `tee -p` keeps
+    # reading after the SSH session drops (e.g. the reset removed the Wi-Fi
+    # profile it ran over), so the binary never hits a broken pipe.
+    local -a st
+    set +e
+    timeout --kill-after=10 "$((RESET_TIMEOUT + 30))" \
+        systemd-run --wait --pipe --collect \
+        --unit="${RESET_UNIT}" \
+        -p "EnvironmentFile=-${ENV_FILE}" \
+        -p "RuntimeMaxSec=${RESET_TIMEOUT}" \
+        -p TimeoutStopSec=15 \
+        "${bin}" reset --all \
+        </dev/null 2>&1 9>&- | tee -p /dev/null 9>&-
+    st=("${PIPESTATUS[@]}")
+    set -e
+    case "${st[0]}" in
+        0) step_ok "${what}" ;;
+        1) step_failed "${what}: some categories failed, or the unit failed/timed out (see the JSON lines and systemd-run's result above)" ;;
+        124 | 137) step_failed "${what}: systemd-run did not return within $((RESET_TIMEOUT + 30))s" ;;
+        *) step_failed "${what}: exit code ${st[0]} (see systemd-run's output above)" ;;
+    esac
+}
+
+# Stops and forgets leftover transient units (VPN tunnels, firewall and
+# routing oneshots). Best effort: the reset already stops what it knows.
+uninstall_leftover_units() {
+    log "step: stop leftover rpi-netmgr-* units"
+    if systemctl stop 'rpi-netmgr-*' 9>&- && systemctl reset-failed 'rpi-netmgr-*' 9>&-; then
+        step_ok "stop leftover rpi-netmgr-* units"
+    else
+        step_warn "stop leftover rpi-netmgr-* units (check: systemctl list-units 'rpi-netmgr-*')"
+    fi
+}
+
+uninstall_unit() {
+    local what="disable and remove ${UNIT_DEST}" ok=yes
+    log "step: ${what}"
+    if [[ -e "${UNIT_DEST}" || -L "${UNIT_DEST}" ]]; then
+        systemctl disable --quiet "${UNIT_NAME}" 9>&- || { log "systemctl disable failed"; ok=no; }
+        rm -f -- "${UNIT_DEST}" || { log "could not remove ${UNIT_DEST}"; ok=no; }
+    fi
+    # In case `disable` failed or the unit file was already gone.
+    rm -f -- "/etc/systemd/system/multi-user.target.wants/${UNIT_NAME}" || ok=no
+    systemctl daemon-reload 9>&- || { log "systemctl daemon-reload failed"; ok=no; }
+    systemctl reset-failed "${UNIT_NAME}" 9>&- 2>/dev/null || true
+    if [[ "${ok}" == yes && ! -e "${UNIT_DEST}" ]]; then
+        step_ok "${what}"
+    else
+        step_failed "${what}"
+    fi
+}
+
+# Removes fixed path $1 (recursively). Absent counts as success.
+uninstall_remove() {
+    local p="$1"
+    log "step: remove ${p}"
+    if [[ ! -e "${p}" && ! -L "${p}" ]]; then
+        step_ok "remove ${p} (absent)"
+        return 0
+    fi
+    if rm -rf -- "${p}" && [[ ! -e "${p}" && ! -L "${p}" ]]; then
+        step_ok "remove ${p}"
+    else
+        step_failed "remove ${p}"
+    fi
+}
+
+# Removes the staging dir recorded in DEPLOY_CONF (validated like an install
+# does, plus: its last component must be STAGING_NAME).
+uninstall_staging() {
+    local staging
+    log "step: remove the staging dir"
+    if [[ ! -e "${DEPLOY_CONF}" && ! -L "${DEPLOY_CONF}" ]]; then
+        step_warn "staging dir unknown (${DEPLOY_CONF} missing); remove ~/${STAGING_NAME} by hand"
+        return 0
+    fi
+    if ! staging="$(read_staging_dir)"; then
+        step_failed "remove the staging dir: ${DEPLOY_CONF} is invalid"
+        return 0
+    fi
+    if [[ "$(basename "${staging}")" != "${STAGING_NAME}" || "${staging}" == "/${STAGING_NAME}" ]]; then
+        step_failed "remove the staging dir: refusing unexpected path ${staging}"
+        return 0
+    fi
+    # rm -rf on the path itself never follows a symlink there.
+    uninstall_remove "${staging}"
+}
+
+do_uninstall() {
+    # The SSH session can drop mid-way (e.g. the reset deletes the Wi-Fi
+    # profile it runs over). Keep going: no SIGHUP, writes just fail.
+    trap '' HUP PIPE
+    log "uninstalling rpi-netmgr"
+
+    local stopped=no
+    uninstall_stop_service && stopped=yes
+    uninstall_reset "${stopped}"
+    uninstall_leftover_units
+    uninstall_unit
+    uninstall_remove "${BASE_DIR}"
+    uninstall_remove "${STATE_DIR}"
+    uninstall_remove "${ENV_FILE}"
+    uninstall_staging
+    uninstall_remove "${SUDOERS_FILE}"
+    uninstall_remove "${DEPLOY_CONF}"
+    # The lock file we hold lives here; flock keeps working on the unlinked
+    # file until this process exits.
+    uninstall_remove "${LOCK_DIR}"
+    exec 9>&-
+    # Last: bash keeps reading this script from its open file descriptor.
+    uninstall_remove "${HELPER_PATH}"
+
+    log "summary:"
+    local line
+    for line in "${UNINSTALL_SUMMARY[@]}"; do
+        printf '  %s\n' "${line}" || true
+    done
+    log "not removed: Bluetooth bonds of paired phones (see the README to remove them by hand)"
+    if (( UNINSTALL_FAILURES > 0 )); then
+        log "uninstall finished with ${UNINSTALL_FAILURES} failed step(s); fix them by hand (the helper and sudoers rule are gone)"
+        exit "${UNINSTALL_FAILED_EXIT}"
+    fi
+    log "uninstall complete"
+}
+
 # Takes an exclusive lock in a root-only directory (R1: a lock in the
 # world-writable /run/lock could be pre-created or held by any user).
 take_lock() {
@@ -404,6 +635,7 @@ main() {
             case "$1" in
                 --version) printf '%s\n' "${HELPER_VERSION}"; exit 0 ;;
                 --rollback) mode=rollback ;;
+                --uninstall) mode=uninstall ;;
                 *) usage ;;
             esac
             ;;
@@ -417,6 +649,7 @@ main() {
     case "${mode}" in
         install) do_install ;;
         rollback) do_rollback ;;
+        uninstall) do_uninstall ;;
     esac
 }
 

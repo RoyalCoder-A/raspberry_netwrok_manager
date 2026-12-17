@@ -26,8 +26,8 @@ use rpi_netmgr_core::{
     routing::RoutingBackend,
     vpn::{UnitState, VpnBackend},
     wifi::{
-        BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest, Connected, Interface,
-        WifiBackend, WifiNetwork,
+        AppProfile, BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest,
+        Connected, Interface, WifiBackend, WifiNetwork,
     },
 };
 
@@ -131,6 +131,10 @@ impl WifiBackend for UnavailableBackend {
     fn disconnect<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Err(Error::Unavailable(UNAVAILABLE.into())) })
     }
+
+    fn app_profiles(&self) -> BoxFuture<'_, Result<Vec<AppProfile>>> {
+        Box::pin(async { Err(Error::Unavailable(UNAVAILABLE.into())) })
+    }
 }
 
 /// The hotspot backend for this platform.
@@ -199,6 +203,11 @@ impl HotspotBackend for UnavailableHotspotBackend {
     fn firewall_available(&self) -> bool {
         false
     }
+
+    /// No profile can exist.
+    fn ap_profile_ifaces(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// The policy-routing backend for this platform.
@@ -237,8 +246,12 @@ impl RoutingBackend for UnavailableRoutingBackend {
         Box::pin(async { Err(Error::Unavailable(ROUTING_UNAVAILABLE.into())) })
     }
 
-    fn forwarding_enabled(&self) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(async { Ok(false) })
+    fn read_forwarding(&self) -> BoxFuture<'_, Result<(u8, u8)>> {
+        Box::pin(async { Err(Error::Unavailable(ROUTING_UNAVAILABLE.into())) })
+    }
+
+    fn restore_forwarding(&self, _ip_forward: u8, _rp_filter: u8) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(ROUTING_UNAVAILABLE.into())) })
     }
 
     fn tools_available(&self) -> bool {

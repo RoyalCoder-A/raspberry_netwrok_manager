@@ -1,10 +1,10 @@
-use std::{fmt, net::Ipv4Addr, str::FromStr, time::Duration};
+use std::{fmt, net::Ipv4Addr, str::FromStr, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
-    http::StatusCode,
-    middleware,
+    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
+    http::{Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
@@ -12,6 +12,7 @@ use rpi_netmgr_core::{
     ServiceInfo,
     discovery::current_net_info,
     hotspot::{Client, Hotspot, HotspotList, HotspotRequest, MacAddr},
+    reset::{ResetCategory, ResetRequest},
     routing::{self, ReorderRequest, Route, RouteList, RouteRequest},
     vpn::{self, CreateVpn, Created, UpdateVpn, VpnConfig, VpnList},
     wifi::{ConnectRequest, InterfaceStatus, Operation, WifiNetwork},
@@ -20,7 +21,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
 
-use crate::{auth::require_bearer, config::read_hostname, error::ApiError, state::AppState};
+use crate::{
+    auth::require_bearer,
+    config::read_hostname,
+    error::ApiError,
+    state::{AppState, ResetState, aborted_report},
+};
 
 /// Builds the full application router.
 pub fn app(state: AppState) -> Router {
@@ -34,8 +40,10 @@ pub fn app(state: AppState) -> Router {
 }
 
 /// `/api/v1`: `/health` is public; everything else needs the bearer token.
+/// While a reset runs, every route except `/reset` answers mutating
+/// requests with 409 (the reset gate, checked after the token).
 fn api_v1(state: AppState) -> Router<AppState> {
-    let protected = Router::new()
+    let gated = Router::new()
         .route("/network", get(network))
         .route("/wifi/{iface}/networks", get(wifi_networks))
         .route("/wifi/{iface}/connect", post(wifi_connect))
@@ -88,9 +96,134 @@ fn api_v1(state: AppState) -> Router<AppState> {
         )
         .route("/routes/{id}/enable", post(routes_enable))
         .route("/routes/{id}/disable", post(routes_disable))
+        // Only the routes above are gated; `/reset` is added afterwards.
+        .route_layer(middleware::from_fn_with_state(state.clone(), reset_gate));
+    let protected = gated
+        .route(
+            "/reset",
+            get(reset_get)
+                .post(reset_start)
+                .layer(DefaultBodyLimit::max(RESET_BODY_LIMIT)),
+        )
         // `route_layer`: unknown paths stay 404 instead of turning into 401.
+        // Added last, so it runs before the reset gate.
         .route_layer(middleware::from_fn_with_state(state, require_bearer));
     Router::new().route("/health", get(health)).merge(protected)
+}
+
+/// Fixed message of the reset gate and of a second `POST /reset`
+/// (`{"error":"conflict: reset in progress"}`).
+const RESET_IN_PROGRESS: &str = "reset in progress";
+
+/// Reset gate: while a reset runs, `POST`/`PUT`/`PATCH`/`DELETE` get 409
+/// `{"error":"conflict: reset in progress"}`. Reads pass untouched.
+/// Applied to every protected route except `/reset`. Background loops are
+/// not affected (they read the emptied stores).
+///
+/// A mutating request holds a read guard of `reset_lock` until its response
+/// is ready, and the reset task takes the write guard before it starts, so
+/// change requests already running when a reset begins finish first (none
+/// can write after a store was cleared). The guard is only tried, never
+/// awaited: while the reset holds the lock or waits for it (tokio's RwLock
+/// is fair, so a queued writer makes `try_read` fail), the request gets the
+/// 409 at once. The HTTP timeout (30 s) bounds how long a request can hold
+/// it.
+async fn reset_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if !mutating {
+        return next.run(req).await;
+    }
+    let in_progress = || {
+        ApiError::from(rpi_netmgr_core::Error::Conflict(RESET_IN_PROGRESS.into())).into_response()
+    };
+    if state.reset_job.is_running() {
+        return in_progress();
+    }
+    let Ok(_guard) = state.reset_lock.try_read() else {
+        return in_progress();
+    };
+    next.run(req).await
+}
+
+// ---------------------------------------------------------------------------
+// Reset
+//
+// `POST /reset` validates the request, switches the job to `running` and
+// runs `ResetService::run` on a background task (stopping VPNs and hotspots
+// can take longer than the HTTP timeout); `GET /reset` reports progress and
+// keeps the last report until the next reset or a restart. Wi-Fi profiles
+// that are active right now are kept, so the app doesn't cut off its own
+// connection.
+// ---------------------------------------------------------------------------
+
+/// Body limit of `POST /reset` (six booleans).
+const RESET_BODY_LIMIT: usize = 1024;
+
+/// Generic hint for malformed `POST /reset` bodies.
+const RESET_BODY_SHAPE: &str = "body must be JSON: {\"routes\": bool, \"hotspots\": bool, \"vpns\": bool, \"free\": bool, \"wifi\": bool, \"forwarding\": bool}";
+
+/// `{"reset": ResetState}`.
+#[derive(Debug, Serialize)]
+struct ResetResponse {
+    reset: ResetState,
+}
+
+/// `GET /reset`: 200 `{"reset"}`.
+async fn reset_get(State(state): State<AppState>) -> Json<ResetResponse> {
+    Json(ResetResponse {
+        reset: state.reset_job.snapshot(),
+    })
+}
+
+/// `POST /reset`: 202 `{"reset"}` (state `running`); 400 if the request is
+/// invalid; 409 if a reset is already running.
+async fn reset_start(
+    State(state): State<AppState>,
+    body: Result<Json<ResetRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, RESET_BODY_SHAPE)),
+    };
+    req.validate()?;
+    let Some(started) = state.reset_job.try_start(req) else {
+        return Err(rpi_netmgr_core::Error::Conflict(RESET_IN_PROGRESS.into()).into());
+    };
+    tracing::info!(request = ?req, "reset started");
+
+    let job = Arc::clone(&state.reset_job);
+    let service = Arc::clone(&state.reset);
+    let progress_job = Arc::clone(&job);
+    let lock = Arc::clone(&state.reset_lock);
+    let run = tokio::spawn(async move {
+        // Waits for change requests that passed the gate before the job
+        // switched to `running`; new ones get 409 from now on. Dropped when
+        // this task ends (or panics), so the gate always reopens.
+        let _drained = lock.write().await;
+        let progress = move |category: ResetCategory| {
+            tracing::info!(%category, "reset step");
+            progress_job.set_step(category);
+        };
+        service.run(&req, true, &progress).await
+    });
+    // A supervisor, so a panicking reset still ends in `done` and the gate
+    // opens again.
+    tokio::spawn(async move {
+        let report = match run.await {
+            Ok(report) => report,
+            Err(e) => {
+                tracing::error!(error = %e, "reset task failed");
+                aborted_report(&req)
+            }
+        };
+        tracing::info!(failed = report.any_failed(), "reset finished");
+        job.finish(report);
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(ResetResponse { reset: started })).into_response())
 }
 
 async fn health() -> Json<ServiceInfo> {

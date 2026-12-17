@@ -4,20 +4,31 @@
 # Usage:
 #   backend/deploy/deploy.sh <user>@<host>              build, upload, install
 #   backend/deploy/deploy.sh <user>@<host> --rollback   switch to previous release
+#   backend/deploy/deploy.sh <user>@<host> --uninstall --yes
+#       reset everything the app changed on the Pi, then remove the backend
+#       completely (service, releases, state incl. VPN configs and API token,
+#       env file incl. BLE PIN, staging dir, sudoers rule, helper). Without
+#       --yes it only prints what would be removed and exits 2. No build, no
+#       upload, no health check.
 #
 # Environment (optional):
 #   RPI_NETMGR_PORT   HTTP port used for the health check (default 8080)
 #
 # Exit codes:
-#   0  deployed (or rolled back) and the health check passed
-#   1  unexpected error
-#   2  usage error / invalid user or host
+#   0  deployed (or rolled back) and the health check passed; or uninstalled
+#   1  unexpected error (incl. the SSH connection dropping during uninstall)
+#   2  usage error / invalid user or host / --uninstall without --yes
 #   3  one-time bootstrap needed: run the printed `ssh -t ... sudo ...` command
+#      (for --uninstall: also when the helper is older than the local one)
 #   4  preflight failed (Docker not running, SSH key auth, not aarch64/systemd)
 #   5  build failed
 #   6  upload failed
-#   7  install/rollback on the Pi failed (the helper printed the journal)
+#   7  install/rollback on the Pi failed (the helper printed the journal); for
+#      --uninstall: the uninstall did not run (sudo refused, lock held, early
+#      helper error); safe to retry
 #   8  health check failed
+#   9  uninstall ran every step but some failed (helper exit 3; it printed a
+#      per-step summary)
 #
 # Must stay compatible with macOS's /bin/bash 3.2.
 set -euo pipefail
@@ -39,19 +50,31 @@ fail() {
     exit "${code}"
 }
 usage() {
-    printf 'usage: %s <user>@<host> [--rollback]\n' "$(basename "$0")" >&2
+    printf 'usage: %s <user>@<host> [--rollback | --uninstall --yes]\n' "$(basename "$0")" >&2
     exit 2
 }
 
 # --- arguments ----------------------------------------------------------------
 
-[[ $# -ge 1 && $# -le 2 ]] || usage
+[[ $# -ge 1 && $# -le 3 ]] || usage
 target="$1"
 mode="deploy"
-if [[ $# -eq 2 ]]; then
-    [[ "$2" == "--rollback" ]] || usage
-    mode="rollback"
-fi
+confirmed="no"
+case $# in
+    1) ;;
+    2)
+        case "$2" in
+            --rollback) mode="rollback" ;;
+            --uninstall) mode="uninstall" ;;
+            *) usage ;;
+        esac
+        ;;
+    3)
+        [[ "$2" == "--uninstall" && "$3" == "--yes" ]] || usage
+        mode="uninstall"
+        confirmed="yes"
+        ;;
+esac
 
 [[ "${target}" == *@* ]] || usage
 user="${target%%@*}"
@@ -68,7 +91,7 @@ port="${RPI_NETMGR_PORT:-8080}"
 [[ "${port}" =~ ^[0-9]{1,5}$ && "${port}" -ge 1 && "${port}" -le 65535 ]] \
     || fail 2 "invalid RPI_NETMGR_PORT '${port}'"
 
-readonly user host port mode
+readonly user host port mode confirmed
 readonly dest="${user}@${host}"
 readonly bootstrap_cmd="ssh -t ${dest} 'sudo bash ~/${STAGING_NAME}/pi-bootstrap.sh'"
 
@@ -112,7 +135,9 @@ preflight() {
         docker info >/dev/null 2>&1 \
             || fail 4 "the Docker daemon is not running. Start Docker Desktop (open -a Docker), wait until it is up, then retry."
     fi
-    command -v curl >/dev/null 2>&1 || fail 4 "curl not found"
+    if [[ "${mode}" != uninstall ]]; then
+        command -v curl >/dev/null 2>&1 || fail 4 "curl not found"
+    fi
 
     # The first remote call opens the shared connection and doubles as the
     # SSH login check.
@@ -160,7 +185,8 @@ upload() {
 }
 
 # Exits 3 unless the helper is installed, callable via `sudo -n`, and (for a
-# deploy) identical to the local pi-install.sh (version and SHA-256).
+# deploy) identical to the local pi-install.sh (version and SHA-256), or (for
+# an uninstall) at least the local version.
 check_helper() {
     local out remote_ver remote_sum
     out="$(remote "v=\$(sudo -n ${HELPER} --version 2>/dev/null) || v=missing; s=\$(sha256sum ${HELPER} 2>/dev/null | cut -d' ' -f1); echo \"\$v \${s:-missing}\"")" \
@@ -175,6 +201,17 @@ check_helper() {
 
     local local_ver local_sum
     local_ver="$(sed -n 's/^readonly HELPER_VERSION="\(.*\)"$/\1/p' "${script_dir}/pi-install.sh")"
+    [[ "${local_ver}" =~ ^[0-9]+$ ]] || fail 1 "cannot read HELPER_VERSION from ${script_dir}/pi-install.sh"
+
+    if [[ "${mode}" == uninstall ]]; then
+        # Older helpers have no --uninstall (and their sudoers rule doesn't
+        # allow it). A matching checksum isn't needed for this.
+        if [[ ! "${remote_ver}" =~ ^[0-9]+$ ]] || (( 10#${remote_ver} < 10#${local_ver} )); then
+            need_bootstrap "the helper on ${dest} (version ${remote_ver}) is older than the local one (version ${local_ver}) and cannot uninstall"
+        fi
+        return 0
+    fi
+
     local_sum="$(shasum -a 256 "${script_dir}/pi-install.sh" | cut -d' ' -f1)"
     if [[ "${remote_ver}" != "${local_ver}" || "${remote_sum}" != "${local_sum}" ]]; then
         need_bootstrap "the helper on ${dest} (version ${remote_ver}) differs from the local one (version ${local_ver})"
@@ -185,6 +222,14 @@ need_bootstrap() {
     say "$1."
     if [[ "${mode}" == rollback ]]; then
         say "Rollback needs the helper. Run a normal deploy first."
+    elif [[ "${mode}" == uninstall ]]; then
+        # --uninstall uploads nothing, so the staging dir may still hold an
+        # older helper; a deploy uploads the current one first.
+        say "Uninstall needs the current helper. If you haven't deployed with this checkout yet, run a normal deploy first:"
+        printf '\n    %s %s\n\n' "$0" "${dest}" >&2
+        say "It uploads the current helper and, if needed, exits 3 and prints this one-time bootstrap command (it asks for your sudo password):"
+        printf '\n    %s\n\n' "${bootstrap_cmd}" >&2
+        say "The bootstrap also (re)installs the backend. Then run the uninstall again: $0 ${dest} --uninstall --yes"
     else
         say "One-time bootstrap needed. Run this in your own terminal (it asks for your sudo password):"
         printf '\n    %s\n\n' "${bootstrap_cmd}" >&2
@@ -194,7 +239,18 @@ need_bootstrap() {
 }
 
 run_helper() {
-    if [[ "${mode}" == rollback ]]; then
+    if [[ "${mode}" == uninstall ]]; then
+        say "uninstalling on ${dest} (the reset can take up to a few minutes)..."
+        local rc=0
+        # Passes the helper output through: one line per step, then a summary.
+        remote "sudo -n ${HELPER} --uninstall" || rc=$?
+        case "${rc}" in
+            0) ;;
+            3) fail 9 "uninstall finished with errors on ${dest} (see the step summary above)" ;;
+            255) fail 1 "lost the SSH connection to ${dest} during the uninstall (e.g. the reset removed the Wi-Fi network it ran over). The helper keeps going on the Pi. Check by hand: ssh ${dest} 'ls -d /opt/rpi-netmgr /var/lib/rpi-netmgr ${HELPER}'" ;;
+            *) fail 7 "uninstall did not run on ${dest} (helper exit ${rc}, e.g. sudo refused, another helper run holds the lock, or an early error; see above). It is safe to retry." ;;
+        esac
+    elif [[ "${mode}" == rollback ]]; then
         say "rolling back on ${dest}..."
         remote "sudo -n ${HELPER} --rollback" || fail 7 "rollback failed on ${dest}"
     else
@@ -221,10 +277,38 @@ health_check() {
     exit 8
 }
 
+# --uninstall without --yes: say exactly what would go, change nothing.
+print_uninstall_plan() {
+    say "--uninstall resets and removes rpi-netmgr from ${dest}. It deletes:"
+    printf '%s\n' \
+        "  - everything the app changed: routes, hotspots, VPN tunnels, freed interfaces," \
+        "    Wi-Fi networks joined through the app, and the forwarding sysctls (restored" \
+        "    only if their original values are known)" \
+        "  - the rpi-netmgr service (/etc/systemd/system/rpi-netmgr.service), stopped and disabled" \
+        "  - /opt/rpi-netmgr (all releases)" \
+        "  - /var/lib/rpi-netmgr (API token, VPN configs and credentials, hotspot and route state)" \
+        "  - /etc/rpi-netmgr.env (BLE PIN and settings)" \
+        "  - ~${user}/${STAGING_NAME} (upload area)" \
+        "  - /run/rpi-netmgr, /etc/sudoers.d/rpi-netmgr, /etc/rpi-netmgr-deploy.conf and" \
+        "    ${HELPER} (the deploy helper itself)" \
+        "  Not removed: Bluetooth bonds of paired phones, Wi-Fi and wired profiles made outside the app." >&2
+    say "To proceed: $0 ${dest} --uninstall --yes"
+    exit 2
+}
+
 main() {
+    if [[ "${mode}" == uninstall && "${confirmed}" != yes ]]; then
+        print_uninstall_plan
+    fi
     trap cleanup EXIT
     setup_ssh
     preflight
+    if [[ "${mode}" == uninstall ]]; then
+        check_helper
+        run_helper
+        say "done. rpi-netmgr was removed from ${dest}."
+        return 0
+    fi
     if [[ "${mode}" == deploy ]]; then
         build
         upload

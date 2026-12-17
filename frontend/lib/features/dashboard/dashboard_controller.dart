@@ -682,6 +682,7 @@ String freeErrorText(
   String iface, {
   required bool free,
 }) {
+  if (e.resetInProgress) return resetInProgressText;
   if (isHotspotOnConflict(e) ||
       (!free && e.kind == WifiTransportErrorKind.conflict)) {
     return 'Turn off the hotspot on $iface first.';

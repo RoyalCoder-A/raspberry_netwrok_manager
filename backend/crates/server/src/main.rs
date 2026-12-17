@@ -6,21 +6,26 @@ mod net;
 mod routes;
 mod state;
 
-use std::{sync::Arc, time::Duration};
+use std::{io::Write, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use rpi_netmgr_core::{
     free::FreeStore,
     hotspot::{HotspotService, HotspotStore},
+    reset::{ResetCategory, ResetRequest, ResetService},
     routing::{RouteService, RouteStore},
     token::ApiToken,
     vpn::{VpnService, VpnStore},
     wifi::WifiService,
 };
+use serde_json::json;
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle, time::MissedTickBehavior};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{config::Config, state::AppState};
+use crate::{
+    config::Config,
+    state::{AppState, ResetJob},
+};
 
 /// How long to wait for background tasks to stop after the HTTP server.
 const TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -39,8 +44,181 @@ const ROUTES_FORCE_EVERY: u32 = 6;
 /// three oneshot loads of `net::routing::ROUTES_JOB_TIMEOUT` each).
 const ROUTES_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Upper bound for `rpi-netmgr-server reset --all` (the uninstall helper
+/// kills it after 180 s).
+const CLI_RESET_TIMEOUT: Duration = Duration::from_secs(170);
+
+const USAGE: &str = "usage: rpi-netmgr-server [reset --all]";
+
+/// What the command line asks for.
+enum Mode {
+    /// No arguments: run the HTTP server.
+    Serve,
+    /// `reset --all`: reset everything and exit.
+    ResetAll,
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => Mode::Serve,
+        ["reset", "--all"] => Mode::ResetAll,
+        _ => {
+            eprintln!("{USAGE}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("rpi-netmgr-server: could not start the async runtime: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match mode {
+        Mode::Serve => match runtime.block_on(serve()) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                std::process::ExitCode::FAILURE
+            }
+        },
+        Mode::ResetAll => {
+            let code = runtime.block_on(reset_cli());
+            // Don't wait for a stuck blocking task after a timeout.
+            runtime.shutdown_timeout(TASK_SHUTDOWN_TIMEOUT);
+            code
+        }
+    }
+}
+
+/// The services shared by the HTTP server and the reset CLI.
+struct Services {
+    wifi: Arc<WifiService>,
+    vpn: Arc<VpnService>,
+    hotspot: Arc<HotspotService>,
+    routes: Arc<RouteService>,
+    reset: Arc<ResetService>,
+}
+
+/// Loads the stores from the configured paths and builds the services on
+/// this platform's backends. Starts nothing.
+async fn build_services(config: &Config) -> anyhow::Result<Services> {
+    let free_store = load_free_store(config).await?;
+    let wifi = Arc::new(WifiService::new(net::backend()).with_free_store(free_store));
+    let vpn_store = load_vpn_store(config).await?;
+    let vpn = Arc::new(VpnService::new(net::vpn_backend(), vpn_store));
+    let hotspot_store = load_hotspot_store(config).await?;
+    let hotspot = Arc::new(HotspotService::new(
+        net::hotspot_backend(),
+        hotspot_store,
+        Arc::clone(&wifi),
+    ));
+    let routes_store = load_routes_store(config).await?;
+    let routes = Arc::new(RouteService::new(
+        net::routing_backend(),
+        routes_store,
+        Arc::clone(&hotspot),
+        Arc::clone(&vpn),
+    ));
+    let reset = Arc::new(ResetService::new(
+        Arc::clone(&routes),
+        Arc::clone(&hotspot),
+        Arc::clone(&vpn),
+        Arc::clone(&wifi),
+    ));
+    Ok(Services {
+        wifi,
+        vpn,
+        hotspot,
+        routes,
+        reset,
+    })
+}
+
+/// Writes one line to stdout, ignoring errors (the uninstall helper's SSH
+/// session may be gone; the reset must go on).
+fn print_line(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// `rpi-netmgr-server reset --all`: the full reset of the uninstall, without
+/// HTTP, BLE or the reconcile loops (the service is stopped by then).
+/// Wi-Fi profiles in use are kept (`keep_active`), so a headless Pi stays
+/// reachable. Logs go to stderr; stdout gets one JSON line per step start
+/// (`{"step":"<category>"}`) and one per category result
+/// (`{"category","status","detail","removed"}`), then
+/// `{"done":true,"failed":bool}`. Exit code: 0 if no category `failed`, 1
+/// otherwise (also on a config error or the [`CLI_RESET_TIMEOUT`]).
+async fn reset_cli() -> std::process::ExitCode {
+    tracing_subscriber::registry()
+        .with(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rpi_netmgr_server=info,rpi_netmgr_core=info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .init();
+
+    let run = async {
+        // Same env as the service, but BLE is never used here, so its
+        // settings (e.g. a missing BLE_PIN) can't stop the reset.
+        let config =
+            Config::from_lookup(|key| std::env::var(key).ok(), config::read_hostname, false)?;
+        let services = build_services(&config).await?;
+        let progress = |category: ResetCategory| {
+            print_line(&json!({ "step": category }).to_string());
+        };
+        Ok::<_, anyhow::Error>(
+            services
+                .reset
+                .run(&ResetRequest::all(), true, &progress)
+                .await,
+        )
+    };
+    let report = match tokio::time::timeout(CLI_RESET_TIMEOUT, run).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(e)) => {
+            eprintln!("rpi-netmgr-server: reset failed: {e:#}");
+            print_line(
+                &json!({ "done": true, "failed": true, "error": "setup failed" }).to_string(),
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+        Err(_) => {
+            eprintln!(
+                "rpi-netmgr-server: reset timed out after {}s",
+                CLI_RESET_TIMEOUT.as_secs()
+            );
+            print_line(&json!({ "done": true, "failed": true, "error": "timed out" }).to_string());
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    for category in &report.categories {
+        match serde_json::to_string(category) {
+            Ok(line) => print_line(&line),
+            Err(e) => eprintln!("rpi-netmgr-server: could not encode a result: {e}"),
+        }
+    }
+    let failed = report.any_failed();
+    print_line(&json!({ "done": true, "failed": failed }).to_string());
+    if failed {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}
+
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             EnvFilter::try_from_default_env()
@@ -51,23 +229,13 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
     let token = Arc::new(load_token(&config).await?);
-    let free_store = load_free_store(&config).await?;
-    let wifi = Arc::new(WifiService::new(net::backend()).with_free_store(free_store));
-    let vpn_store = load_vpn_store(&config).await?;
-    let vpn = Arc::new(VpnService::new(net::vpn_backend(), vpn_store));
-    let hotspot_store = load_hotspot_store(&config).await?;
-    let hotspot = Arc::new(HotspotService::new(
-        net::hotspot_backend(),
-        hotspot_store,
-        Arc::clone(&wifi),
-    ));
-    let routes_store = load_routes_store(&config).await?;
-    let routes = Arc::new(RouteService::new(
-        net::routing_backend(),
-        routes_store,
-        Arc::clone(&hotspot),
-        Arc::clone(&vpn),
-    ));
+    let Services {
+        wifi,
+        vpn,
+        hotspot,
+        routes,
+        reset,
+    } = build_services(&config).await?;
 
     // Re-apply freed interfaces (autoconnect is runtime-only in
     // NetworkManager, so it was reset by a reboot), then the enabled
@@ -101,6 +269,9 @@ async fn main() -> anyhow::Result<()> {
         vpn,
         hotspot,
         routes,
+        reset,
+        reset_job: Arc::new(ResetJob::default()),
+        reset_lock: Arc::new(tokio::sync::RwLock::new(())),
         token,
         bind_addr: config.bind_addr,
         ble_iface: config.ble.as_ref().and_then(|b| b.iface.clone()),

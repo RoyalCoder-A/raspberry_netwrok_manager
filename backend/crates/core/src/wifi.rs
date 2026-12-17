@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use crate::discovery::is_rfc1918;
 use crate::free::FreeStore;
+use crate::reset::{CategoryResult, Outcome, ResetCategory};
 use crate::{Error, Result};
 
 /// How long a backend may take to activate a new connection.
@@ -164,6 +165,32 @@ impl ConnRef {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// NetworkManager `user.data` key that marks Wi-Fi client profiles the app
+/// created (value [`APP_PROFILE_TAG_VALUE`]). [`WifiBackend::connect`] sets
+/// it on new profiles.
+pub const APP_PROFILE_TAG_KEY: &str = "rpi-netmgr.created";
+/// Value of [`APP_PROFILE_TAG_KEY`].
+pub const APP_PROFILE_TAG_VALUE: &str = "1";
+
+/// `connection.id` the app has always given the client profiles it creates:
+/// `"<ssid> (<iface>)"`. A wireless profile with exactly this id (for its
+/// own SSID and bound interface) counts as created by the app.
+pub fn app_profile_id(ssid: &str, iface: &str) -> String {
+    format!("{ssid} ({iface})")
+}
+
+/// A Wi-Fi client profile the app created, as listed by
+/// [`WifiBackend::app_profiles`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppProfile {
+    pub conn: ConnRef,
+    /// The interface the profile is bound to, if any.
+    pub iface: Option<String>,
+    pub ssid: String,
+    /// Whether it is active or activating right now.
+    pub active: bool,
 }
 
 /// Successful [`WifiBackend::connect`].
@@ -346,6 +373,14 @@ pub trait WifiBackend: Send + Sync {
     /// Disconnects `iface` (deactivates its active connection). Succeeds if
     /// it is already disconnected. Idempotent.
     fn disconnect<'a>(&'a self, iface: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// The saved wireless client profiles the app created: those tagged
+    /// with `user.data` [`APP_PROFILE_TAG_KEY`]`=`[`APP_PROFILE_TAG_VALUE`],
+    /// and those whose `connection.id` is exactly
+    /// [`app_profile_id`]`(ssid, iface)` for their own SSID and bound
+    /// interface. Never AP (hotspot) profiles, wired profiles or other
+    /// profiles. Used by [`WifiService::delete_app_profiles`].
+    fn app_profiles(&self) -> BoxFuture<'_, Result<Vec<AppProfile>>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -680,6 +715,85 @@ impl WifiService {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// Reset step "free": unfrees every stored interface (autoconnect back
+    /// on, then removed from the store). An interface that isn't present
+    /// as Wi-Fi is only removed from the store (the autoconnect flag is
+    /// runtime-only). An interface with a hotspot still on, or held by
+    /// another step, stays free and is reported (fail-safe), as is a failed
+    /// backend call or store write. `removed` counts unfreed interfaces.
+    /// No std mutex is held across an `.await`.
+    pub async fn reset_free(&self) -> CategoryResult {
+        let mut out = Outcome::default();
+        let names = self.free_names();
+        if names.is_empty() {
+            return out.into_result(ResetCategory::Free);
+        }
+        // `None`: unknown, so try the backend for every interface.
+        let present: Option<HashSet<String>> = match self.backend.interfaces().await {
+            Ok(list) => Some(
+                list.into_iter()
+                    .filter(|i| i.kind == InterfaceKind::Wifi)
+                    .map(|i| i.name)
+                    .collect(),
+            ),
+            Err(e) => {
+                out.note(format!("could not list the interfaces: {e}"));
+                None
+            }
+        };
+        for iface in names {
+            let Ok(_held) = self.hold(&iface, false) else {
+                out.problem(format!("{iface}: another operation is running; left free"));
+                continue;
+            };
+            if self.is_hotspot_on(&iface) {
+                out.problem(format!("{iface}: {HOTSPOT_ON}; left free"));
+                continue;
+            }
+            let result = if present.as_ref().is_some_and(|p| !p.contains(&iface)) {
+                self.store_remove(&iface)
+            } else {
+                self.unfree_step(&iface).await
+            };
+            match result {
+                Ok(()) => out.removed_one(),
+                Err(e) => out.problem(format!("{iface}: {e}")),
+            }
+        }
+        out.into_result(ResetCategory::Free)
+    }
+
+    /// Reset step "wifi": deletes the Wi-Fi client profiles the app created
+    /// ([`WifiBackend::app_profiles`]). With `keep_active`, profiles that
+    /// are active right now are kept (the app may be connected through
+    /// them) and reported as `kept: in use: <ssid>`; the result is then
+    /// `partial`. `removed` counts deleted profiles.
+    pub async fn delete_app_profiles(&self, keep_active: bool) -> CategoryResult {
+        let mut out = Outcome::default();
+        let profiles = match self.backend.app_profiles().await {
+            Ok(p) => p,
+            Err(e) => {
+                out.problem(format!("could not list the Wi-Fi profiles: {e}"));
+                return out.into_result(ResetCategory::Wifi);
+            }
+        };
+        for profile in profiles {
+            if keep_active && profile.active {
+                out.progressed = true;
+                out.problem(format!("kept: in use: {}", profile.ssid));
+                continue;
+            }
+            match self.backend.delete(&profile.conn).await {
+                Ok(()) => out.removed_one(),
+                Err(e) => out.problem(format!(
+                    "could not delete the profile for {}: {e}",
+                    profile.ssid
+                )),
+            }
+        }
+        out.into_result(ResetCategory::Wifi)
     }
 
     /// Whether a hotspot is enabled on `iface` (see

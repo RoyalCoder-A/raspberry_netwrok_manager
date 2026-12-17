@@ -281,6 +281,43 @@ impl VpnStore {
         result.map_err(save_error)
     }
 
+    /// Removes the directory of every id in `1..=MAX_CONFIGS` (credentials
+    /// first), stored or leftover, then writes an empty index. Returns how
+    /// many index entries were removed and one message per failure. An
+    /// entry whose directory can't be removed stays in the index.
+    pub(crate) fn remove_all(&mut self) -> (usize, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut failed = Vec::new();
+        for id in 1..=MAX_CONFIGS {
+            let result = remove_file_if_exists(&self.file(id, AUTH_FILE))
+                .and_then(|()| remove_file_if_exists(&self.file(id, PROXY_AUTH_FILE)))
+                .and_then(|()| remove_dir_if_exists(&self.config_dir(id)));
+            if let Err(e) = result {
+                errors.push(format!(
+                    "could not remove the files of VPN config {id}: {e}"
+                ));
+                failed.push(id);
+            }
+        }
+        let next: BTreeMap<u8, Entry> = self
+            .entries
+            .iter()
+            .filter(|(id, _)| failed.contains(id))
+            .map(|(id, e)| (*id, e.clone()))
+            .collect();
+        let before = self.entries.len();
+        if next.len() == before && !self.dir.join(INDEX_FILE).exists() {
+            return (0, errors);
+        }
+        match self.persist(next) {
+            Ok(()) => (before - self.entries.len(), errors),
+            Err(e) => {
+                errors.push(save_error(e).to_string());
+                (0, errors)
+            }
+        }
+    }
+
     fn write_files(&self, id: u8, files: &Files) -> io::Result<()> {
         let secrets = [
             (AUTH_FILE, &files.auth),

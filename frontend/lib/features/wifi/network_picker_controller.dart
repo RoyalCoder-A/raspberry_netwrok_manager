@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../api/pi_api_client.dart';
 import '../../models/network.dart';
 import '../../net/phone_wifi.dart';
 import 'wifi_transport.dart';
@@ -46,6 +47,7 @@ bool isHotspotOnConflict(WifiTransportException e) =>
 /// even over BLE, where the Pi sends just the `conflict` code.
 String transportErrorText(WifiTransportException e, String iface) =>
     switch (e.kind) {
+      _ when e.resetInProgress => resetInProgressText,
       WifiTransportErrorKind.busy =>
         isHotspotOnConflict(e)
             ? 'Turn off the hotspot on $iface first.'

@@ -263,5 +263,9 @@ mod dbus {
         fn firewall_available(&self) -> bool {
             nft_installed()
         }
+
+        fn ap_profile_ifaces(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+            Box::pin(self.nm.ap_profile_ifaces())
+        }
     }
 }

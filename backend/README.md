@@ -168,6 +168,10 @@ The token is the content of `API_TOKEN_FILE` (default `/var/lib/rpi-netmgr/api-t
 | `DELETE /routes/{id}` | `204` | 401, 404, 500 |
 | `POST /routes/{id}/enable` and `…/disable` (no body) | `200 {"route":Route}`. Idempotent. | 401, 404, 500 |
 | `PUT /routes/order` body `{"ids":[3,1,2]}` | `200 {"routes":[Route]}` in the new order. `ids` must be a permutation of all route ids. | 400 not a permutation or malformed body, 401, 413, 500 |
+| `POST /reset` body ResetRequest (max 1 KiB) | `202 {"reset":ResetState}` (state `running`); the reset runs in the background, poll `GET /reset` | 400 no category, `forwarding` without `routes`, or malformed body, 401, 409 `conflict: reset in progress`, 413 |
+| `GET /reset` | `200 {"reset":ResetState}` | 401 |
+
+While a reset runs, **every other** `POST`, `PUT`, `PATCH` and `DELETE` route returns `409 {"error":"conflict: reset in progress"}` (the reset gate; after the token check). `GET`s keep working. See [Reset](#reset).
 
 Shapes:
 - **Interface:** `{"name":"wlan0","kind":"wifi"|"ethernet","state":"connected"|"connecting"|"disconnected"|"unavailable","ssid":str|null,"signal":0-100|null,"ipv4":"192.168.1.20"|null,"operation":Operation|null,"free":bool}` (`free` is always `false` for Ethernet)
@@ -182,6 +186,9 @@ Shapes:
 - **Source:** `{"type":"this_pi"}` | `{"type":"all_hotspots"}` | `{"type":"hotspot","iface":"wlan1"}` | `{"type":"local_network","iface":"wlan0"}` | `{"type":"cidr","cidr":"192.168.1.0/24"}`
 - **Destination:** `{"type":"internet"}` | `{"type":"local_network","iface":"eth0"}` | `{"type":"cidr","cidr":"8.8.8.8/32"}`. `{"type":"hotspot",…}` is rejected with `400` (hotspot clients can't be reached from other networks; see [Policy routes](#policy-routes)).
 - **Via:** `{"type":"vpn","id":3}` | `{"type":"interface","iface":"wlan0"}` | `{"type":"block"}`
+- **ResetRequest:** `{"routes":bool,"hotspots":bool,"vpns":bool,"free":bool,"wifi":bool,"forwarding":bool}`; a missing field is `false`.
+- **ResetState:** `{"state":"idle"|"running"|"done","step":Category|null,"request":ResetRequest|null,"report":ResetReport|null,"started_at":str|null,"finished_at":str|null}`. Timestamps are RFC 3339 UTC (`2026-12-18T09:30:00Z`). `step` is the category running now. `idle` = no reset since the server started; the last `done` state (with its report) stays until the next reset or a restart.
+- **ResetReport:** `{"categories":[CategoryResult]}`, always all six in run order. **CategoryResult:** `{"category":Category,"status":"ok"|"partial"|"failed"|"skipped","detail":str|null,"removed":n}`. **Category:** `"routes"|"hotspots"|"vpns"|"free"|"wifi"|"forwarding"`.
 - **Errors:** `{"error":"<message>"}` with the status codes above. Busy errors start with `busy: `, conflicts with `conflict: `.
 
 Input rules (the same over BLE): interface name `^[a-zA-Z0-9_-]{1,15}$` and must be a Wi-Fi interface; SSID 1–32 bytes of UTF-8 without control characters; password `null` for open networks, else 8–63 printable ASCII characters or exactly 64 hex characters.
@@ -300,7 +307,7 @@ Validation: 1–8 sources and 1–8 destinations without duplicates, names 1–6
   - `rt_mark_pre` (filter prerouting, -90, after DNAT; forwarded sources) and `rt_mark_out` (route output, -90; This Pi): skip replies (`ct direction reply`), packets to the Pi itself (`fib daddr type local`) and OpenVPN's own packets (`meta mark 0x5300`); `rt_mark_pre` then skips, per enabled hotspot, packets entering it with a source outside its subnet (`iifname "<hs>" ip saddr != <subnet> return`; never marked); then per enabled route in order `<src> <dst> meta mark set 0x52NN ct mark set 0x5252 return`, or `drop` for Block.
   - `rt_forward` (filter forward, -160): accepts marked packets. The hotspot table's `route_allowed` chain lets a hotspot's original-direction packets through only with such a current packet mark, and replies only with ct mark `0x5252`. `rt_postnat` (nat postrouting, 100): masquerades them. `rt_guard` (filter postrouting, 0): for each kill-switch route, drops its mark leaving through any device but the target (the real kill switch, independent of route timing).
 - **ip** (`ip -force -batch`): first `rule flush priority P` for 10000–10031 and a flush of tables 1001–1032, then per active VPN/interface route `rule add priority 10000+p fwmark 0x52NN/0xffff lookup 10NN` and the table: `default dev rvpn<id>`, or `default via <gw> dev <iface>` plus the interface subnet (`default dev <iface>` without a gateway); with the kill switch also `unreachable default metric 4294967295`, so the lookup never falls through to `main`.
-- **sysctl**: while at least one route is enabled, `net.ipv4.ip_forward=1` and `net.ipv4.conf.all.rp_filter=2` (loose). Set once per server start; a forced pass re-runs it only if `/proc/sys/net/ipv4/ip_forward` or `/proc/sys/net/ipv4/conf/all/rp_filter` no longer reads `1` / `2`. Never turned off again (NetworkManager's shared mode needs forwarding too).
+- **sysctl**: while at least one route is enabled, `net.ipv4.ip_forward=1` and `net.ipv4.conf.all.rp_filter=2` (loose). Set once per server start; a forced pass re-runs it only if `/proc/sys/net/ipv4/ip_forward` or `/proc/sys/net/ipv4/conf/all/rp_filter` no longer reads `1` / `2`. Before the first change, the values found are recorded once in `ROUTES_DIR/sysctl-original.json` (see [Reset](#reset)). Never turned off again, except by a reset with `forwarding` (NetworkManager's shared mode needs forwarding too).
 - **Loading** (the server spawns no process): systemd transient oneshot units over D-Bus, in this order, each waited for (up to 8 s): `rpi-netmgr-routes-sysctl.service` (`/usr/sbin/sysctl -w …`), `rpi-netmgr-routes-fw.service` (`/usr/sbin/nft -f ROUTES_DIR/routes.nft`), `rpi-netmgr-routes-ip.service` (`/usr/sbin/ip -force -batch ROUTES_DIR/routes.ip`). The argv is fixed; files are rendered only from parsed values (addresses, validated interface names, ids). Default gateways come from `/proc/net/route` (at most 64 KiB).
 
 **Reconcile.** At startup (after the hotspot and VPN pass, bounded to 15 s, forced) and every **5 s** in its own loop (each pass bounded to 30 s), the routes are rendered against the live state and only changed files are loaded; every 30 s the load is forced while a route is enabled, which repairs an external `nft flush ruleset` or `ip rule flush`. Every API change reconciles immediately; if that fails, the change is still saved, the response is still 2xx, and the route shows `error` with the reason in `detail`. A load that failed is not retried every 5 s: the same error is reported until the routes change, or until the next forced pass (30 s); the route's `detail` then ends with "(retried when the routes change or on the next full refresh)" (this hint is not part of the logged error). The loop logs a failure only when its message changes, and logs once when loading works again. Debugging: `journalctl -u rpi-netmgr-routes-fw -u rpi-netmgr-routes-ip -u rpi-netmgr-routes-sysctl`, `sudo nft list table ip rpi_netmgr_routes`, `ip rule`, `ip route show table 10NN`.
@@ -313,6 +320,26 @@ Validation: 1–8 sources and 1–8 destinations without duplicates, names 1–6
 - Tunnels that were **already running** before the upgrade lack OpenVPN's `mark`: disconnect and connect them once (or reboot), otherwise a This Pi route could catch the tunnel's own packets.
 - **Deadlock (This Pi → Internet via VPN):** OpenVPN's lookup of a hostname `remote` is ordinary Pi traffic, not marked as the tunnel's. While the VPN is really down, the DNS redirect is off, but with the kill switch **on** a lookup to a resolver outside the Pi's own subnets (e.g. `8.8.8.8` in `/etc/resolv.conf`) is still blocked, so the tunnel can't come up. Worse, with **`persist-tun`** in the config, `rvpn<id>` keeps its address while OpenVPN reconnects: the route still counts as "up", the DNS redirect stays on, and the lookup goes into the dead tunnel, even with the kill switch off. For VPNs used by This Pi routes, use an **IP address** for `remote` and avoid `persist-tun`.
 - This Pi routes with Block, or with the kill switch on while the target is down, can cut the Pi's own internet. Replies to incoming connections (the app's HTTP API) and LAN/hotspot traffic are never affected.
+
+### Reset
+
+Reverts what the app changed on the Pi, per category (HTTP only; the app's **Reset Pi…** page, all categories checked by default). `POST /reset` starts it as a background job (stopping VPNs and hotspots can take longer than the 30 s HTTP timeout) and `GET /reset` reports the current `step` and, at the end, the report. Only one reset runs at a time (a second `POST` → `409`).
+
+**Categories, in this order** (best effort: a failing category doesn't stop the others; each reports `ok`, `partial`, `failed` or `skipped`, a `detail` and how many items were `removed`):
+1. **routes**: deletes every policy route, then **always** loads the empty state: the `ip rpi_netmgr_routes` nft table is removed, and every rule priority 10000–10031 and table 1001–1032 is flushed, even when nothing was stored or loaded by this process.
+2. **hotspots**: turns off and deletes every stored hotspot (its profile and config), deletes every leftover NetworkManager profile named `rpi-netmgr-hotspot-*`, and removes the `inet rpi_netmgr_hotspot` table.
+3. **vpns**: stops all 16 units `rpi-netmgr-vpn1..16` (stored or not; a missing unit counts as stopped) and deletes every config directory, credentials included.
+4. **free**: makes every freed interface usable again (autoconnect back on). Runs after the hotspots, because unfreeing is refused while a hotspot is on.
+5. **wifi**: deletes the Wi-Fi client profiles **joined through the app**: profiles created from now on carry the NetworkManager tag `user.data` `rpi-netmgr.created=1`; older ones are matched only when their `connection.id` is exactly `"<ssid> (<interface-name>)"` (the format the app has always used) for their own SSID and bound interface. **Profiles that are active right now are kept** and reported as `kept: in use: <ssid>` (status `partial`), so the app never cuts off its own connection. Remove such a profile by hand if needed (`nmcli connection delete <id>`).
+6. **forwarding**: restores `net.ipv4.ip_forward` and `net.ipv4.conf.all.rp_filter` (see the rule below). Needs **routes** in the same request (`400` otherwise; enabled routes need forwarding) and is `skipped` unless the routes step was `ok` in this run.
+
+**Not reset:** the API token, phones paired over BLE (they stay paired; their BlueZ bonds remain), wired/Ethernet profiles, Wi-Fi profiles created outside the app (e.g. in Raspberry Pi Imager or with `nmcli`), and anything else on the OS.
+
+**The sysctl rule.** Before the routes feature changes `ip_forward` / `rp_filter` for the first time, it records the values it found in `ROUTES_DIR/sysctl-original.json` (`0600`, written once, never overwritten): `{"ip_forward":0|1,"rp_filter":0|1|2}`, or `{"unknown":true}` if they already were `1` / `2` (then it can't be told whether the app or something else, e.g. Docker or NetworkManager's shared mode, set them). A reset with `forwarding` runs `sysctl -w net.ipv4.ip_forward=<n> net.ipv4.conf.all.rp_filter=<n>` as the oneshot unit `rpi-netmgr-routes-sysctl.service` only for a **known, in-range** record (the integers are rendered by the server), then deletes the record. An unknown or missing record is `skipped` with "original values unknown; left as is": a blind `ip_forward=0` would break Docker and other routers on the Pi. **A Pi that ran the routes feature before this version reports "original unknown"** (the values were already `1` / `2` when the record was first written), until the backend is reinstalled on a Pi with forwarding off.
+
+**Reset gate.** While a reset runs, every other mutating request (`POST`/`PUT`/`PATCH`/`DELETE`) returns `409 {"error":"conflict: reset in progress"}`. Change requests that were already running when the reset was started finish first: the reset waits for them (at most the 30 s HTTP timeout) before its first step, so none can write into a store after it was cleared. The background reconcile loops keep running; they read the now-empty stores. BLE Wi-Fi commands are not gated.
+
+**CLI.** `rpi-netmgr-server reset --all` runs the same reset with every category (Wi-Fi profiles in use are kept here too) without starting HTTP, BLE or the reconcile loops, and exits. Stop the service first (the uninstall helper does). It reads the same environment variables as the service (BLE settings are ignored); the uninstall helper runs it as the transient unit `rpi-netmgr-uninstall-reset.service` with `EnvironmentFile=` and `RuntimeMaxSec=180` (see [Uninstall](#uninstall)). The helper recognizes a binary with this mode by its usage line `usage: rpi-netmgr-server [reset --all]`, so keep that text unchanged. Output on stdout, one JSON object per line: `{"step":"<category>"}` before each step, one CategoryResult per category, then `{"done":true,"failed":bool}`; logs go to stderr. Exit code `0` if no category `failed`, `1` otherwise (also on a setup error or after its internal 170 s timeout), `2` for any other arguments (usage). Only the exact form `reset --all` is accepted.
 
 ## BLE GATT contract
 
@@ -529,6 +556,27 @@ Requires `sudo apt install iproute2 nftables procps`, a working VPN config (id 1
 - [ ] **Errors**: `POST /routes` with a duplicate name → `409`; a 33rd route → `409`; `{"type":"cidr","cidr":"0.0.0.0/0"}` → `400`; `this_pi` mixed with a hotspot source → `400`; malformed JSON → `400` with the generic message; `PUT /routes/order` with a missing id → `400`; `DELETE /routes/0`, `/routes/33`, `/routes/abc` → `404`. Delete VPN 1 → its routes show `error` ("VPN 1 …"), and with the kill switch on their traffic stays blocked.
 - [ ] **Disable / delete**: `POST /routes/1/disable` → `disabled`, its rule and table are gone; `DELETE /routes/1` → `204`. With no route left, the nft table is removed.
 
+### Reset and uninstall checklist
+
+Not yet verified on hardware. Set up first: two policy routes, a hotspot on `wlan1` (on), a VPN connected, `wlan1` free, a network joined through the app on `wlan0` (the one the app uses) and another app-joined profile that is not active, plus one Wi-Fi profile made by hand (`nmcli`). `T` and base as above.
+
+- [ ] **Tag**: join a network through the app, then `nmcli -f user.data connection show "<ssid> (wlan0)"` shows `rpi-netmgr.created = 1` (needs NetworkManager ≥ 1.8).
+- [ ] **Validation**: `POST /reset` `{}` → `400`; `{"forwarding":true}` → `400`; `{"routes":true,"forwarding":true}` with `Content-Type` missing → `415`.
+- [ ] **Start and gate**: `POST /reset` with all six `true` → `202`, `state` `running`; at once `POST /routes` (any body) → `409 {"error":"conflict: reset in progress"}`; `GET /routes` → `200`; a second `POST /reset` → `409`.
+- [ ] **Progress**: `GET /reset` every second shows `step` moving routes → hotspots → vpns → free → wifi → forwarding, then `done` with all six categories, `started_at` / `finished_at` set.
+- [ ] **Routes**: `sudo nft list table ip rpi_netmgr_routes` → no such table; `ip rule` has no priority 10000–10031; `ip route show table 1001` is empty.
+- [ ] **Hotspots**: the AP is gone, `nmcli connection show | grep rpi-netmgr-hotspot` is empty, `sudo nft list table inet rpi_netmgr_hotspot` → no such table. A profile created by hand as `nmcli connection add type wifi ifname wlan1 con-name rpi-netmgr-hotspot-wlan1 ssid x mode ap` beforehand (without a stored hotspot) is deleted too.
+- [ ] **VPNs**: `systemctl list-units 'rpi-netmgr-vpn*'` shows nothing running, `/var/lib/rpi-netmgr/vpn` holds no config directories.
+- [ ] **Free**: `wlan1` is no longer free (`GET /network`), and it reconnects by itself if it has a saved profile.
+- [ ] **Wi-Fi**: the inactive app-joined profile is gone, the active one on `wlan0` is kept (`detail` `kept: in use: <ssid>`, status `partial`), the hand-made profile and wired profiles are untouched; the app is still connected.
+- [ ] **Forwarding**: on this (already used) Pi → `skipped`, "original values unknown; left as is", and `sysctl net.ipv4.ip_forward` unchanged. On a fresh Pi with `ip_forward=0`: enable a route, check `cat /var/lib/rpi-netmgr/routes/sysctl-original.json` → `{"ip_forward":0,"rp_filter":…}`; reset → `ok`, `sysctl net.ipv4.ip_forward` → `0`, the file is gone.
+- [ ] **After done**: `POST /routes` works again; `GET /reset` keeps the report until the service restarts (`idle` after).
+- [ ] **CLI**: `sudo systemctl stop rpi-netmgr; sudo systemd-run --wait --pipe --collect --unit=rpi-netmgr-uninstall-reset.service -p EnvironmentFile=-/etc/rpi-netmgr.env -p RuntimeMaxSec=180 /opt/rpi-netmgr/current/rpi-netmgr-server reset --all; echo $?` → JSON lines on stdout, exit `0` (or `1` if a category failed); `… reset` alone → usage, exit `2`. Start the service again.
+- [ ] **Uninstall**: `deploy.sh <user>@<host> --uninstall` (no `--yes`) → prints the plan, exit `2`, nothing changed. With `--yes` → the step summary, exit `0`; `/opt/rpi-netmgr`, `/var/lib/rpi-netmgr`, `/etc/rpi-netmgr.env`, the unit, `/etc/sudoers.d/rpi-netmgr`, `/etc/rpi-netmgr-deploy.conf` and `/usr/local/sbin/rpi-netmgr-install` are gone; SSH over the active Wi-Fi still works.
+- [ ] **Old helper**: on a Pi with the previous helper, `--uninstall --yes` → exit `3`; a normal deploy then prints the bootstrap command.
+- [ ] **Old binary**: with only a release that has no reset mode, the reset step fails with "binary has no reset mode; nothing was reset", no server is started (`journalctl -u rpi-netmgr-uninstall-reset` is empty), and the uninstall goes on (exit `9`).
+- [ ] **Did not run**: with another helper run holding the lock (or `sudo` refused), `--uninstall --yes` → exit `7`, nothing removed; retrying afterwards works.
+
 ## Deploy to a Pi
 
 The binary is built on the dev machine (the "source") and copied to the Pi over SSH. The Pi never compiles anything. Agents can do the whole flow with the `deploy-pi` skill (`.opencode/skills/deploy-pi/SKILL.md`).
@@ -540,6 +588,7 @@ Requirements:
 ```sh
 backend/deploy/deploy.sh <user>@<host>              # build, upload, install, health check
 backend/deploy/deploy.sh <user>@<host> --rollback   # switch to the previous release
+backend/deploy/deploy.sh <user>@<host> --uninstall --yes   # reset everything, then remove the backend
 backend/deploy/build-arm64.sh                       # build only
 ```
 
@@ -549,7 +598,7 @@ backend/deploy/build-arm64.sh                       # build only
 ```sh
 ssh -t <user>@<host> 'sudo bash ~/rpi-netmgr-staging/pi-bootstrap.sh'
 ```
-It installs a root-owned install helper and a sudoers rule that allows the user to run **only** that helper without a password, with exactly the arguments `""` (none), `--rollback` and `--version`. Then it performs the first install. After that, `deploy.sh` runs unattended. If `pi-install.sh` changes (version or content), `deploy.sh` asks for the bootstrap again. Trade-off: the SSH user can then replace the root-run backend without a password.
+It installs a root-owned install helper and a sudoers rule that allows the user to run **only** that helper without a password, with exactly the arguments `""` (none), `--rollback`, `--uninstall` and `--version`. Then it performs the first install. After that, `deploy.sh` runs unattended. If `pi-install.sh` changes (version or content), `deploy.sh` asks for the bootstrap again. Trade-off: the SSH user can then replace the root-run backend without a password.
 
 **First install only:** the helper creates `/etc/rpi-netmgr.env` with a random 8-digit `BLE_PIN` and prints `BLE_PIN (shown once): ########`. Write it down. Later deploys never touch the env file. To see it again: `sudo grep BLE_PIN /etc/rpi-netmgr.env`.
 
@@ -564,7 +613,7 @@ It installs a root-owned install helper and a sudoers rule that allows the user 
 | `/etc/rpi-netmgr.env` | root 0600 | `BLE_PIN=…` and other settings. Created once, never overwritten. |
 | `/usr/local/sbin/rpi-netmgr-install` | root 0755 | Install helper (`deploy/pi-install.sh`), the only thing sudoers allows |
 | `/etc/rpi-netmgr-deploy.conf` | root 0644 | `STAGING_DIR=…`, set by the bootstrap from `SUDO_USER` |
-| `/etc/sudoers.d/rpi-netmgr` | root 0440 | `<user> ALL=(root) NOPASSWD: /usr/local/sbin/rpi-netmgr-install "", … --rollback, … --version` |
+| `/etc/sudoers.d/rpi-netmgr` | root 0440 | `<user> ALL=(root) NOPASSWD: /usr/local/sbin/rpi-netmgr-install "", … --rollback, … --uninstall, … --version` |
 
 ### What the helper does
 
@@ -581,18 +630,52 @@ Install (no arguments):
 
 `--rollback` points `current` at the release before it and restarts the service.
 
+`--uninstall`: see [Uninstall](#uninstall).
+
+### Uninstall
+
+```sh
+backend/deploy/deploy.sh <user>@<host> --uninstall          # prints what will be removed, exits 2
+backend/deploy/deploy.sh <user>@<host> --uninstall --yes    # does it
+```
+
+It doesn't build or upload anything; it runs `sudo -n /usr/local/sbin/rpi-netmgr-install --uninstall` on the Pi. The helper logs each step, keeps going when one fails, and prints a summary at the end:
+1. stops `rpi-netmgr`;
+2. runs `rpi-netmgr-server reset --all` (see [Reset](#reset)) as the transient unit `rpi-netmgr-uninstall-reset.service` (`systemd-run --wait --pipe`, `EnvironmentFile=-/etc/rpi-netmgr.env`, so the env file is parsed exactly as systemd parses it for the service, and `RuntimeMaxSec=180`). Only a binary that has the reset mode is ever started (an older binary would ignore the arguments and start the full server): the current release's, else the newest release that has it; if none has it, the step fails with "binary has no reset mode; nothing was reset". It is skipped if the service could not be stopped. **Wi-Fi profiles in use are kept**, so a headless Pi stays reachable; a failure here is logged and the uninstall goes on;
+3. stops leftover `rpi-netmgr-*` transient units (a warning if that fails), then disables the service, removes the unit and runs `daemon-reload`;
+4. deletes `/opt/rpi-netmgr`, `/var/lib/rpi-netmgr` (the API token, VPN configs, …), `/etc/rpi-netmgr.env` (the BLE PIN), `/run/rpi-netmgr` and the staging dir;
+5. last, removes `/etc/sudoers.d/rpi-netmgr`, `/etc/rpi-netmgr-deploy.conf` and the helper itself (a failure after this point needs a manual fix).
+
+**Deploy first if the helper is old.** A helper older than the local one has no `--uninstall` (or its sudoers rule doesn't allow it): `deploy.sh` then exits `3`. `--uninstall` uploads nothing, so run a normal deploy first (`deploy.sh <user>@<host>`): it uploads the current helper and prints the one-time bootstrap command if needed. Run that (it also installs the current backend), then run the uninstall again.
+
+**Results** (`deploy.sh --uninstall --yes`):
+- `0`: everything removed; the helper printed the step summary.
+- `9`: the helper ran every step, but some failed (see the `FAILED` lines of the summary). **Don't retry**: the helper and the sudoers rule are gone by then, so fix the rest by hand (`ssh -t <user>@<host> sudo …`). A failed reset leaves the app's network changes in place.
+- `7`: the uninstall did not run (e.g. sudo refused, another helper run holds the lock, or an early helper error). Nothing (or almost nothing) was removed and the helper is still there, so it is **safe to retry** once the cause is fixed.
+- `1`: the SSH connection was lost during the uninstall (e.g. the reset removed the Wi-Fi network it ran over). The helper keeps going on the Pi; check by hand once it is reachable again (`ls -d /opt/rpi-netmgr /var/lib/rpi-netmgr /usr/local/sbin/rpi-netmgr-install`).
+- `3`: the helper is too old (or missing); deploy first, see above.
+
+**BlueZ bonds are not removed** (the backend doesn't track which bonded device is which phone). To remove them by hand on the Pi:
+```sh
+bluetoothctl devices            # lists bonded/known devices: "Device AA:BB:CC:DD:EE:FF <name>"
+bluetoothctl remove <MAC>       # for each phone you paired with the Pi
+```
+Also "forget" the Pi in the phone's Bluetooth settings.
+
 ### `deploy.sh` exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Deployed (or rolled back) and `GET /api/v1/health` returned `"name":"rpi-netmgr"` |
-| 2 | Usage error or invalid user/host |
-| 3 | One-time bootstrap needed: run the printed command |
+| 0 | Deployed (or rolled back) and `GET /api/v1/health` returned `"name":"rpi-netmgr"`; or uninstalled |
+| 1 | Unexpected error; during `--uninstall`: the SSH connection was lost (the helper keeps going on the Pi) |
+| 2 | Usage error or invalid user/host, or `--uninstall` without `--yes` |
+| 3 | One-time bootstrap needed: run the printed command (`--uninstall`: the helper is too old; deploy first) |
 | 4 | Preflight failed: Docker not running, SSH key login failed, not aarch64 or not systemd |
 | 5 | Build failed |
 | 6 | Upload failed |
-| 7 | Install or rollback failed on the Pi (the helper printed the journal and restored the previous release) |
+| 7 | Install or rollback failed on the Pi (the helper printed the journal and restored the previous release); `--uninstall`: the uninstall did not run, safe to retry |
 | 8 | Health check failed after about 20 s (journal tail printed) |
+| 9 | `--uninstall` finished with errors (the helper printed a per-step summary); don't retry, fix by hand |
 
 The health check uses port 8080; set `RPI_NETMGR_PORT` if you changed `BIND_ADDR`.
 

@@ -10,7 +10,8 @@
 #   2. records the staging dir in /etc/rpi-netmgr-deploy.conf (root 0644),
 #   3. creates /opt/rpi-netmgr,
 #   4. writes /etc/sudoers.d/rpi-netmgr (0440, checked with `visudo -cf`)
-#      allowing SUDO_USER to run only that helper, with exact arguments,
+#      allowing SUDO_USER to run only that helper, with exact arguments
+#      (none, --rollback, --uninstall, --version),
 #   5. runs the first install.
 #
 # Re-running it is safe; it is also how an updated helper gets installed.
@@ -85,8 +86,8 @@ sudoers_tmp="$(mktemp /etc/sudoers.d/.rpi-netmgr.XXXXXX)"
 {
     printf '# Managed by rpi-netmgr pi-bootstrap.sh. Allows only the deploy helper,\n'
     printf '# with exactly these argument lists.\n'
-    printf '%s ALL=(root) NOPASSWD: %s "", %s --rollback, %s --version\n' \
-        "${user}" "${HELPER_DEST}" "${HELPER_DEST}" "${HELPER_DEST}"
+    printf '%s ALL=(root) NOPASSWD: %s "", %s --rollback, %s --uninstall, %s --version\n' \
+        "${user}" "${HELPER_DEST}" "${HELPER_DEST}" "${HELPER_DEST}" "${HELPER_DEST}"
 } >"${sudoers_tmp}"
 chown root:root "${sudoers_tmp}"
 chmod 0440 "${sudoers_tmp}"

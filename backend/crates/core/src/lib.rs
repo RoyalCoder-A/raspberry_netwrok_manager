@@ -9,6 +9,7 @@ pub mod free;
 mod fsutil;
 pub mod hotspot;
 pub mod pin;
+pub mod reset;
 pub mod routing;
 pub mod token;
 pub mod vpn;

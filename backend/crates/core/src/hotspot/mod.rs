@@ -27,7 +27,7 @@ mod firewall;
 mod leases;
 mod store;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,7 @@ pub use crate::fsutil::LoadWarning;
 pub use crate::wifi::{BoxFuture, HOTSPOT_ON};
 
 use self::leases::merge_clients;
+use crate::reset::{CategoryResult, Outcome, ResetCategory};
 use crate::wifi::{InterfaceKind, Password, WifiService, validate_iface_name, validate_ssid};
 use crate::{Error, Result};
 
@@ -458,6 +459,12 @@ pub trait HotspotBackend: Send + Sync {
     /// Whether nftables is installed ([`NFT_PATH`] exists). Cheap and
     /// synchronous.
     fn firewall_available(&self) -> bool;
+
+    /// Interfaces that have a saved profile named [`profile_id`]`(iface)`
+    /// (`rpi-netmgr-hotspot-<iface>`), stored or not. Used by
+    /// [`HotspotService::reset_all`] to delete leftovers; the service
+    /// validates every name before using it.
+    fn ap_profile_ifaces(&self) -> BoxFuture<'_, Result<Vec<String>>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +776,91 @@ impl HotspotService {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// Reset step "hotspots", best effort:
+    ///
+    /// 1. every stored hotspot: deactivate, mark disabled, delete its
+    ///    profile and its config (an interface held by another step is
+    ///    skipped and reported);
+    /// 2. every leftover `rpi-netmgr-hotspot-<iface>` profile
+    ///    ([`HotspotBackend::ap_profile_ifaces`], names validated) is
+    ///    deleted;
+    /// 3. the firewall is rendered from what is left and loaded (with
+    ///    nothing enabled the table is removed), unless nftables is missing.
+    ///
+    /// `removed` counts deleted hotspots plus deleted leftover profiles.
+    /// No std mutex is held across an `.await`.
+    pub async fn reset_all(&self) -> CategoryResult {
+        let mut out = Outcome::default();
+        let configs = lock(&self.store).configs();
+        let mut handled = BTreeSet::new();
+        for config in configs {
+            let iface = config.iface;
+            handled.insert(iface.clone());
+            let Ok(_held) = self.wifi.hold(&iface, true) else {
+                out.problem(format!("hotspot on {iface}: another operation is running"));
+                continue;
+            };
+            if let Err(e) = self.backend.deactivate(&iface).await {
+                // Deleting the profile below deactivates it as well.
+                out.note(format!("hotspot on {iface}: could not deactivate: {e}"));
+            }
+            if let Err(e) = self.set_enabled(&iface, false) {
+                out.problem(format!("hotspot on {iface}: {e}"));
+            }
+            lock(&self.errors).remove(&iface);
+            if let Err(e) = self.backend.delete_profile(&iface).await {
+                out.problem(format!(
+                    "hotspot on {iface}: could not delete the profile: {e}"
+                ));
+                continue;
+            }
+            match lock(&self.store).remove(&iface) {
+                Ok(_) => {
+                    // The config is gone, so the interface no longer counts
+                    // as having a hotspot (even if the write above failed).
+                    self.wifi.set_hotspot_on(&iface, false);
+                    out.removed_one();
+                }
+                Err(e) => out.problem(format!("hotspot on {iface}: {e}")),
+            }
+        }
+
+        match self.backend.ap_profile_ifaces().await {
+            Err(e) => out.problem(format!("could not list hotspot profiles: {e}")),
+            Ok(ifaces) => {
+                for iface in ifaces {
+                    if handled.contains(&iface) {
+                        continue;
+                    }
+                    if validate_iface_name(&iface).is_err() {
+                        out.note("ignored a hotspot profile with an invalid interface name");
+                        continue;
+                    }
+                    let Ok(_held) = self.wifi.hold(&iface, true) else {
+                        out.problem(format!("profile on {iface}: another operation is running"));
+                        continue;
+                    };
+                    match self.backend.delete_profile(&iface).await {
+                        Ok(()) => out.removed_one(),
+                        Err(e) => out.problem(format!(
+                            "could not delete the leftover profile {}: {e}",
+                            profile_id(&iface)
+                        )),
+                    }
+                }
+            }
+        }
+
+        match self.sync_firewall().await {
+            Ok(()) if self.backend.firewall_available() => out.progressed = true,
+            Ok(()) => out.note(format!(
+                "nftables is not installed ({NFT_PATH}); no firewall to remove"
+            )),
+            Err(e) => out.problem(format!("could not remove the hotspot firewall: {e}")),
+        }
+        out.into_result(ResetCategory::Hotspots)
     }
 
     // -- helpers ------------------------------------------------------------

@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/hotspot.dart';
 import '../models/network.dart';
+import '../models/reset.dart';
 import '../models/route.dart';
 import '../models/vpn.dart';
 
@@ -153,9 +154,28 @@ abstract class PiApiClient {
   /// Returns the routes in their new order.
   Future<List<PolicyRoute>> reorderRoutes(List<int> ids);
 
+  /// `POST /reset` (202): starts a reset of the checked categories in the
+  /// background. Poll [getReset] for progress and the report. Throws
+  /// [PiApiErrorKind.invalid] for an invalid selection and a 409 kind (see
+  /// [isResetInProgress]) when a reset already runs.
+  Future<ResetState> startReset(ResetRequest request);
+
+  /// `GET /reset`: the running or last reset.
+  Future<ResetState> getReset();
+
   /// Releases the underlying HTTP client.
   void close();
 }
+
+/// Whether [e] is the server's 409 `conflict: reset in progress`: while a
+/// reset runs, the Pi refuses every other change.
+bool isResetInProgress(PiApiException e) =>
+    (e.kind == PiApiErrorKind.busy || e.kind == PiApiErrorKind.conflict) &&
+    e.message.toLowerCase().contains('reset in progress');
+
+/// User-facing text for [isResetInProgress].
+const String resetInProgressText =
+    'A reset is running on this Pi. Wait for it to finish, then retry.';
 
 /// [PiApiClient] over plain HTTP on the LAN with a Bearer token.
 class HttpPiApiClient implements PiApiClient {
@@ -450,6 +470,22 @@ class HttpPiApiClient implements PiApiClient {
     ),
     PolicyRoute.listFromJson,
     timeout: routeActionTimeout,
+  );
+
+  @override
+  Future<ResetState> startReset(ResetRequest request) => _send(
+    () => _client.post(
+      _uri(['reset']),
+      headers: _jsonHeaders,
+      body: jsonEncode(request.toJson()),
+    ),
+    ResetState.fromWrappedJson,
+  );
+
+  @override
+  Future<ResetState> getReset() => _send(
+    () => _client.get(_uri(['reset']), headers: _authHeaders),
+    ResetState.fromWrappedJson,
   );
 
   @override

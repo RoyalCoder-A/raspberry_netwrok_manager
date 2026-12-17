@@ -37,6 +37,7 @@ use self::sanitize::{Sanitized, Tail, sanitize, valid_host};
 use self::store::{
     AUTH_FILE, CONF_FILE, Entry, Files, PROXY_AUTH_FILE, Secret, SecretChange, StoredProxy,
 };
+use crate::reset::{CategoryResult, Outcome, ResetCategory};
 use crate::{Error, Result};
 
 /// Max number of stored configs (ids are `1..=MAX_CONFIGS`).
@@ -729,6 +730,45 @@ impl VpnService {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// Reset step "vpns", best effort: holds every id it can (a busy id is
+    /// reported, but its unit is still stopped), stops the units of all ids
+    /// `1..=MAX_CONFIGS` concurrently (stored or not; a unit that doesn't exist counts as
+    /// stopped), then deletes every config directory, credentials included,
+    /// and empties the index. A config is deleted even if its stop failed
+    /// (the failure is reported). `removed` counts deleted configs. No std
+    /// mutex is held across an `.await`.
+    pub async fn reset_all(&self) -> CategoryResult {
+        let mut out = Outcome::default();
+        // Held while stopping and deleting, so reconcile can't restart a
+        // tunnel in between.
+        let mut guards = Vec::with_capacity(usize::from(MAX_CONFIGS));
+        for id in 1..=MAX_CONFIGS {
+            match self.hold(id) {
+                Ok(g) => guards.push(g),
+                Err(_) => out.problem(format!("VPN config {id}: another operation is running")),
+            }
+        }
+        // Stopped concurrently (each stop may wait for the unit), so the
+        // whole step takes about as long as the slowest stop; results are
+        // folded in id order.
+        let units: Vec<String> = (1..=MAX_CONFIGS).map(unit_name).collect();
+        let results =
+            futures_util::future::join_all(units.iter().map(|unit| self.backend.stop(unit))).await;
+        for (unit, result) in units.iter().zip(results) {
+            match result {
+                Ok(()) => out.progressed = true,
+                Err(e) => out.problem(format!("could not stop {unit}: {e}")),
+            }
+        }
+        let (removed, errors) = lock(&self.store).remove_all();
+        out.removed = u32::try_from(removed).unwrap_or(u32::MAX);
+        for e in errors {
+            out.problem(e);
+        }
+        drop(guards);
+        out.into_result(ResetCategory::Vpns)
     }
 
     /// Marks `id` busy until the guard drops, else [`Error::Busy`].

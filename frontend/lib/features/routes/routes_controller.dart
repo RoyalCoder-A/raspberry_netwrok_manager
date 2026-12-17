@@ -347,6 +347,7 @@ const String _noHttpText =
 /// message where it explains the problem (invalid field, duplicate name,
 /// too many routes).
 String routeErrorText(PiApiException e) => switch (e.kind) {
+  _ when isResetInProgress(e) => resetInProgressText,
   PiApiErrorKind.unauthorized =>
     "The Pi rejected the app's API token. Reload and retry.",
   // 409s: the client maps every one that isn't the free rule to busy; the

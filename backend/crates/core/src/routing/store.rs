@@ -3,7 +3,11 @@
 //! - `routes.json` (`0600`): `{"routes":[Route config, …]}` in list (rule)
 //!   order, without `status`/`detail`;
 //! - `routes.ip` (`0600`): the last rendered `ip -batch` file;
-//! - `routes.nft` (`0600`): the last rendered nftables ruleset.
+//! - `routes.nft` (`0600`): the last rendered nftables ruleset;
+//! - `sysctl-original.json` (`0600`): the forwarding sysctls before the app
+//!   first changed them (`{"ip_forward":0|1,"rp_filter":0|1|2}` or
+//!   `{"unknown":true}`), written once and never overwritten; removed by a
+//!   forwarding reset.
 //!
 //! Every file is written atomically (see [`crate::fsutil::write_atomically`]).
 //! A missing `routes.json` is an empty store. An unreadable or corrupt one is
@@ -23,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::MAX_ROUTES;
 use super::model::{RouteConfig, RouteSettings};
-use crate::fsutil::{LoadWarning, ensure_private_dir, write_atomically};
+use crate::fsutil::{LoadWarning, ensure_private_dir, remove_file_if_exists, write_atomically};
 use crate::{Error, Result};
 
 /// The routes file inside the routes directory.
@@ -32,6 +36,79 @@ pub const ROUTES_FILE: &str = "routes.json";
 pub const IP_FILE: &str = "routes.ip";
 /// The rendered nftables ruleset inside the routes directory.
 pub const NFT_FILE: &str = "routes.nft";
+/// The original forwarding sysctls inside the routes directory.
+pub const SYSCTL_ORIGINAL_FILE: &str = "sysctl-original.json";
+
+/// The recorded forwarding sysctls before the app first changed them, in
+/// `ROUTES_DIR/sysctl-original.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysctlOriginal {
+    /// `{"ip_forward":0|1,"rp_filter":0|1|2}` (always in range).
+    Known { ip_forward: u8, rp_filter: u8 },
+    /// `{"unknown":true}`: they were already `1`/`2`, so it is not known
+    /// whether the app or something else set them.
+    Unknown,
+}
+
+impl SysctlOriginal {
+    /// `Known` when both values are in range (`ip_forward` 0–1,
+    /// `rp_filter` 0–2), else `None`.
+    pub fn known(ip_forward: u8, rp_filter: u8) -> Option<Self> {
+        (ip_forward <= 1 && rp_filter <= 2).then_some(Self::Known {
+            ip_forward,
+            rp_filter,
+        })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SysctlFile {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unknown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ip_forward: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rp_filter: Option<u8>,
+}
+
+impl From<SysctlOriginal> for SysctlFile {
+    fn from(o: SysctlOriginal) -> Self {
+        match o {
+            SysctlOriginal::Known {
+                ip_forward,
+                rp_filter,
+            } => Self {
+                unknown: false,
+                ip_forward: Some(ip_forward),
+                rp_filter: Some(rp_filter),
+            },
+            SysctlOriginal::Unknown => Self {
+                unknown: true,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+impl TryFrom<SysctlFile> for SysctlOriginal {
+    type Error = ();
+
+    fn try_from(f: SysctlFile) -> std::result::Result<Self, ()> {
+        match f {
+            SysctlFile {
+                unknown: true,
+                ip_forward: None,
+                rp_filter: None,
+            } => Ok(Self::Unknown),
+            SysctlFile {
+                unknown: false,
+                ip_forward: Some(a),
+                rp_filter: Some(b),
+            } => Self::known(a, b).ok_or(()),
+            _ => Err(()),
+        }
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct FileFormat {
@@ -215,6 +292,78 @@ impl RouteStore {
             self.persist(next)?;
         }
         Ok(self.routes.clone())
+    }
+
+    /// Removes every route. Returns how many were stored (no write if none).
+    ///
+    /// Errors: [`Error::Command`] (write failed; the store is unchanged).
+    pub(crate) fn clear(&mut self) -> Result<usize> {
+        let n = self.routes.len();
+        if n > 0 {
+            self.persist(Vec::new())?;
+        }
+        Ok(n)
+    }
+
+    /// Path of `sysctl-original.json`.
+    pub fn sysctl_original_path(&self) -> PathBuf {
+        self.dir.join(SYSCTL_ORIGINAL_FILE)
+    }
+
+    /// Whether `sysctl-original.json` exists (a symlink or other entry at
+    /// that path counts too, so it is never overwritten).
+    pub(crate) fn has_sysctl_original(&self) -> bool {
+        fs::symlink_metadata(self.sysctl_original_path()).is_ok()
+    }
+
+    /// Writes `sysctl-original.json` atomically (`0600`) unless it already
+    /// exists. Returns whether it was written.
+    ///
+    /// Errors: [`Error::Command`] (write failed).
+    pub(crate) fn record_sysctl_original(&mut self, original: SysctlOriginal) -> Result<bool> {
+        if self.has_sysctl_original() {
+            return Ok(false);
+        }
+        let json = serde_json::to_vec(&SysctlFile::from(original))
+            .map_err(|e| Error::Command(format!("could not encode the sysctl values: {e}")))?;
+        ensure_private_dir(&self.dir)
+            .and_then(|()| write_atomically(&self.sysctl_original_path(), &json))
+            .map_err(|e| {
+                Error::Command(format!("could not save the original sysctl values: {e}"))
+            })?;
+        Ok(true)
+    }
+
+    /// Reads `sysctl-original.json`: `Ok(None)` if it doesn't exist.
+    ///
+    /// Errors: [`Error::Command`] (unreadable), [`Error::InvalidInput`]
+    /// (corrupt, or values out of range).
+    pub(crate) fn read_sysctl_original(&self) -> Result<Option<SysctlOriginal>> {
+        let path = self.sysctl_original_path();
+        let content = match fs::read(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(Error::Command(format!(
+                    "could not read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let corrupt = || Error::InvalidInput(format!("{} is corrupt", path.display()));
+        let file: SysctlFile = serde_json::from_slice(&content).map_err(|_| corrupt())?;
+        SysctlOriginal::try_from(file)
+            .map(Some)
+            .map_err(|()| corrupt())
+    }
+
+    /// Removes `sysctl-original.json` (a missing file is not an error).
+    ///
+    /// Errors: [`Error::Command`].
+    pub(crate) fn remove_sysctl_original(&mut self) -> Result<()> {
+        let path = self.sysctl_original_path();
+        remove_file_if_exists(&path)
+            .map_err(|e| Error::Command(format!("could not remove {}: {e}", path.display())))
     }
 
     /// Writes `content` to `routes.ip` or `routes.nft` atomically (`0600`)

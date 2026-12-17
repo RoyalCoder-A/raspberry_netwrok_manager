@@ -256,6 +256,7 @@ const String _noHttpText =
 /// message where it explains the problem (rejected config line, duplicate
 /// name, ...); those never contain secrets.
 String vpnErrorText(PiApiException e) {
+  if (isResetInProgress(e)) return resetInProgressText;
   final detail = _serverDetail(e.message);
   return switch (e.kind) {
     PiApiErrorKind.unauthorized =>

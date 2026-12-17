@@ -8,6 +8,7 @@ import '../../models/pi.dart';
 import '../../net/phone_wifi.dart';
 import '../hotspot/hotspot_controller.dart';
 import '../hotspot/hotspot_panel.dart';
+import '../reset/reset_page.dart';
 import '../routes/routes_controller.dart';
 import '../routes/routes_section.dart';
 import '../vpn/vpn_controller.dart';
@@ -88,6 +89,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
   bool _pinOpen = false;
   bool _pickerOpen = false;
+  bool _resetOpen = false;
 
   @override
   void initState() {
@@ -200,6 +202,32 @@ class _DashboardPageState extends State<DashboardPage> {
     await _hotspot.load();
   }
 
+  /// Opens the reset page (HTTP only; over BLE a hint instead), then
+  /// reloads the dashboard: a reset may have changed every section.
+  Future<void> _openReset() async {
+    if (_resetOpen) return;
+    final c = _controller;
+    if (c.apiClient == null) {
+      _showError(
+        "Reset needs the Pi's network. Put this phone on the same network "
+        'as the Pi.',
+      );
+      return;
+    }
+    _resetOpen = true;
+    await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => ResetPage(
+          client: () => c.apiClient,
+          refreshToken: c.refreshApiToken,
+        ),
+      ),
+    );
+    _resetOpen = false;
+    if (!mounted) return;
+    await _refresh();
+  }
+
   void _showError(String? error) {
     if (error == null || !mounted) return;
     ScaffoldMessenger.of(context)
@@ -230,6 +258,21 @@ class _DashboardPageState extends State<DashboardPage> {
                   tooltip: 'Reload',
                   onPressed: c.refreshing ? null : _refresh,
                   icon: const Icon(Icons.refresh_sharp),
+                ),
+                PopupMenuButton<_DashboardMenu>(
+                  key: const ValueKey('dashboard-menu'),
+                  tooltip: 'More',
+                  icon: const Icon(Icons.more_vert_sharp),
+                  onSelected: (item) => switch (item) {
+                    _DashboardMenu.reset => _openReset(),
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      key: ValueKey('dashboard-menu-reset'),
+                      value: _DashboardMenu.reset,
+                      child: Text('Reset Pi…'),
+                    ),
+                  ],
                 ),
                 const SizedBox(width: KeelSpace.s1),
               ],
@@ -366,6 +409,9 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 }
+
+/// Entries of the dashboard's overflow menu.
+enum _DashboardMenu { reset }
 
 class _Header extends StatelessWidget {
   const _Header({required this.controller, required this.name});

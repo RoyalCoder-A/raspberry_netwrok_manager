@@ -35,10 +35,18 @@ enum WifiTransportErrorKind {
 
 /// Typed error of [WifiTransport]. [message] never contains secrets.
 class WifiTransportException implements Exception {
-  const WifiTransportException(this.kind, this.message);
+  const WifiTransportException(
+    this.kind,
+    this.message, {
+    this.resetInProgress = false,
+  });
 
   final WifiTransportErrorKind kind;
   final String message;
+
+  /// The Pi refused the request because a reset runs on it (HTTP 409
+  /// `reset in progress`, see `isResetInProgress`). Always false over BLE.
+  final bool resetInProgress;
 
   @override
   String toString() => 'WifiTransportException(${kind.name}): $message';
@@ -106,7 +114,11 @@ class HttpWifiTransport implements WifiTransport {
         return await op(_client());
       }
     } on PiApiException catch (e) {
-      throw WifiTransportException(_kindOf(e.kind), e.message);
+      throw WifiTransportException(
+        _kindOf(e.kind),
+        e.message,
+        resetInProgress: isResetInProgress(e),
+      );
     }
   }
 

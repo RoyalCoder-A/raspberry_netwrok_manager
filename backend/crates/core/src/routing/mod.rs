@@ -41,7 +41,9 @@ pub use self::snapshot::{
     HotspotSubnet, IfaceAddr, PROC_NET_ROUTE, PROC_NET_ROUTE_MAX_BYTES, Snapshot,
     parse_proc_net_route,
 };
-pub use self::store::{IP_FILE, NFT_FILE, ROUTES_FILE, RouteStore};
+pub use self::store::{
+    IP_FILE, NFT_FILE, ROUTES_FILE, RouteStore, SYSCTL_ORIGINAL_FILE, SysctlOriginal,
+};
 pub use crate::fsutil::LoadWarning;
 pub use crate::hotspot::NFT_PATH;
 pub use crate::vpn::VPN_SOCKET_MARK;
@@ -50,6 +52,7 @@ pub use crate::wifi::BoxFuture;
 use self::render::{PlannedStatus, render};
 use self::store::Rendered;
 use crate::hotspot::HotspotService;
+use crate::reset::{CategoryResult, Outcome, ResetCategory};
 use crate::vpn::VpnService;
 use crate::{Error, Result};
 
@@ -118,6 +121,41 @@ pub fn forwarding_values_ok(ip_forward: &str, rp_filter_all: &str) -> bool {
     ip_forward.trim() == "1" && rp_filter_all.trim() == "2"
 }
 
+/// Parses the contents of [`PROC_IP_FORWARD`] and [`PROC_RP_FILTER_ALL`]
+/// (surrounding whitespace ignored) into `(ip_forward, rp_filter)`.
+///
+/// Errors: [`Error::Command`] if either isn't a small unsigned integer.
+pub fn parse_forwarding_values(ip_forward: &str, rp_filter_all: &str) -> Result<(u8, u8)> {
+    let parse = |name: &str, s: &str| {
+        s.trim()
+            .parse::<u8>()
+            .map_err(|_| Error::Command(format!("unexpected value of {name}")))
+    };
+    Ok((
+        parse("net.ipv4.ip_forward", ip_forward)?,
+        parse("net.ipv4.conf.all.rp_filter", rp_filter_all)?,
+    ))
+}
+
+/// The complete `sysctl` arguments of
+/// [`RoutingBackend::restore_forwarding`]:
+/// `["-w", "net.ipv4.ip_forward=<a>", "net.ipv4.conf.all.rp_filter=<b>"]`.
+///
+/// Errors: [`Error::InvalidInput`] unless `ip_forward` is 0–1 and
+/// `rp_filter` is 0–2.
+pub fn restore_sysctl_args(ip_forward: u8, rp_filter: u8) -> Result<[String; 3]> {
+    if ip_forward > 1 || rp_filter > 2 {
+        return Err(Error::InvalidInput(
+            "forwarding sysctl values out of range".into(),
+        ));
+    }
+    Ok([
+        "-w".to_owned(),
+        format!("net.ipv4.ip_forward={ip_forward}"),
+        format!("net.ipv4.conf.all.rp_filter={rp_filter}"),
+    ])
+}
+
 // ---------------------------------------------------------------------------
 // Backend port
 // ---------------------------------------------------------------------------
@@ -142,12 +180,20 @@ pub trait RoutingBackend: Send + Sync {
     /// ([`SYSCTL_UNIT`], [`SYSCTL_PATH`], [`SYSCTL_ARGS`]) and waits for it.
     fn enable_forwarding(&self) -> BoxFuture<'_, Result<()>>;
 
-    /// Whether forwarding is currently set up as [`Self::enable_forwarding`]
-    /// leaves it: [`PROC_IP_FORWARD`] reads `1` and [`PROC_RP_FILTER_ALL`]
-    /// reads `2` (see [`forwarding_values_ok`]). Used by forced reconciles
-    /// to repair an external change without re-running `sysctl` every time.
-    /// The service treats an error as "not enabled".
-    fn forwarding_enabled(&self) -> BoxFuture<'_, Result<bool>>;
+    /// The current `(ip_forward, all.rp_filter)`: reads
+    /// [`PROC_IP_FORWARD`] and [`PROC_RP_FILTER_ALL`] (parse them with
+    /// [`parse_forwarding_values`]). Used before the first `sysctl` run to
+    /// record the original values, and by forced reconciles to repair an
+    /// external change without re-running `sysctl` every time (anything but
+    /// `(1, 2)`, or an error, counts as "not enabled").
+    fn read_forwarding(&self) -> BoxFuture<'_, Result<(u8, u8)>>;
+
+    /// Runs `sysctl -w net.ipv4.ip_forward=<ip_forward>
+    /// net.ipv4.conf.all.rp_filter=<rp_filter>` ([`SYSCTL_UNIT`],
+    /// [`SYSCTL_PATH`]) and waits for it; the arguments are built with
+    /// [`restore_sysctl_args`]. The service only passes values in range
+    /// (`ip_forward` 0–1, `rp_filter` 0–2).
+    fn restore_forwarding(&self, ip_forward: u8, rp_filter: u8) -> BoxFuture<'_, Result<()>>;
 
     /// Whether [`IP_PATH`], [`NFT_PATH`] and [`SYSCTL_PATH`] exist. Cheap and
     /// synchronous.
@@ -338,8 +384,9 @@ impl RouteService {
     /// 2. Render `routes.nft` and `routes.ip`; write each only if its text
     ///    changed.
     /// 3. Load, in order, `sysctl` (only with ≥1 enabled route: once per
-    ///    process, or on `force` when [`RoutingBackend::forwarding_enabled`]
-    ///    says it was changed), `nft` (if its text differs from what is
+    ///    process, or on `force` when [`RoutingBackend::read_forwarding`]
+    ///    doesn't read `(1, 2)`; before it runs, the original values are
+    ///    recorded once, see [`SysctlOriginal`]), `nft` (if its text differs from what is
     ///    loaded, or `force` with ≥1 enabled route), then `ip` (same rule).
     ///    The first failure stops the sequence. A failed text (or a failed
     ///    `sysctl`) is not retried by a non-forced call: it returns exactly
@@ -435,7 +482,7 @@ impl RouteService {
         };
         let sysctl_due = out.any_enabled
             && (!applied.forwarding
-                || (force && !self.backend.forwarding_enabled().await.unwrap_or(false)));
+                || (force && !matches!(self.backend.read_forwarding().await, Ok((1, 2)))));
         if sysctl_due
             && !force
             && let Some(e) = &applied.failed_forwarding
@@ -484,6 +531,10 @@ impl RouteService {
 
         if sysctl_due {
             applied.forwarding = false;
+            if let Err(e) = self.record_sysctl_original().await {
+                applied.failed_forwarding = Some(e.clone());
+                return Err((e, true));
+            }
             if let Err(e) = self.backend.enable_forwarding().await {
                 applied.failed_forwarding = Some(e.clone());
                 return Err((e, true));
@@ -522,6 +573,155 @@ impl RouteService {
             Ok(_) => Ok(()),
             Err(e) => not_retried(e),
         }
+    }
+
+    /// Records the current forwarding sysctls in `sysctl-original.json`
+    /// before the first `sysctl` run, unless a record already exists (it is
+    /// never overwritten). Values that already are `(1, 2)`, or can't be
+    /// read or are out of range, are recorded as unknown (it can't be told
+    /// whether something else set them). Called with the reconcile lock
+    /// held, so two records never race.
+    ///
+    /// Errors: [`Error::Command`] if the record can't be written; the
+    /// caller then doesn't change the sysctls.
+    async fn record_sysctl_original(&self) -> Result<()> {
+        if lock(&self.store).has_sysctl_original() {
+            return Ok(());
+        }
+        let original = match self.backend.read_forwarding().await {
+            Ok((1, 2)) | Err(_) => SysctlOriginal::Unknown,
+            Ok((a, b)) => SysctlOriginal::known(a, b).unwrap_or(SysctlOriginal::Unknown),
+        };
+        lock(&self.store).record_sysctl_original(original)?;
+        Ok(())
+    }
+
+    /// Reset step "routes": deletes every route, then always writes and
+    /// loads the empty state (nft: the table is removed; ip: every rule
+    /// priority and table the routes own is flushed), even when nothing is
+    /// stored or nothing was loaded by this process. The forwarding
+    /// sysctls are left alone (see [`Self::reset_forwarding`]).
+    ///
+    /// Best effort: a failed store write doesn't stop the unload. Without
+    /// the tools nothing can have been loaded, so nothing is unloaded.
+    /// Holds the reconcile lock throughout; no std mutex across an
+    /// `.await`.
+    pub async fn reset_all(&self) -> CategoryResult {
+        let mut out = Outcome::default();
+        let mut applied = self.applied.lock().await;
+
+        match lock(&self.store).clear() {
+            Ok(n) => {
+                out.removed = u32::try_from(n).unwrap_or(u32::MAX);
+                out.progressed = true;
+            }
+            Err(e) => out.problem(format!("could not delete the routes: {e}")),
+        }
+        lock(&self.status).clear();
+
+        let empty = render(&[], &Snapshot::default());
+        if !self.backend.tools_available() {
+            out.note(format!(
+                "{IP_PATH}, {NFT_PATH} or {SYSCTL_PATH} is not installed; nothing to unload"
+            ));
+        } else {
+            let paths = {
+                let mut store = lock(&self.store);
+                store
+                    .write_rendered(Rendered::Nft, &empty.nft)
+                    .and_then(|nft| {
+                        store
+                            .write_rendered(Rendered::Ip, &empty.ip)
+                            .map(|ip| (nft, ip))
+                    })
+            };
+            match paths {
+                Err(e) => out.problem(format!("could not write the empty rules: {e}")),
+                Ok((nft_path, ip_path)) => {
+                    applied.nft = None;
+                    match self.backend.apply_nft(&nft_path).await {
+                        Ok(()) => {
+                            applied.nft = Some(empty.nft.clone());
+                            applied.failed_nft = None;
+                            out.progressed = true;
+                        }
+                        Err(e) => {
+                            applied.failed_nft = Some((empty.nft.clone(), e.clone()));
+                            out.problem(format!("could not remove the firewall table: {e}"));
+                        }
+                    }
+                    applied.ip = None;
+                    match self.backend.apply_ip(&ip_path).await {
+                        Ok(()) => {
+                            applied.ip = Some(empty.ip.clone());
+                            applied.failed_ip = None;
+                            out.progressed = true;
+                        }
+                        Err(e) => {
+                            applied.failed_ip = Some((empty.ip.clone(), e.clone()));
+                            out.problem(format!("could not remove the routing rules: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        drop(applied);
+        out.into_result(ResetCategory::Routes)
+    }
+
+    /// Reset step "forwarding": restores the recorded original sysctls
+    /// (`sysctl-original.json`), then deletes the record. A missing or
+    /// unknown record is `skipped` with the detail "original values
+    /// unknown; left as is" (an unknown record is deleted too). Only
+    /// in-range values are ever passed to the backend. Afterwards the next
+    /// enabled route runs `sysctl` (and records the original) again.
+    ///
+    /// Call it only after [`Self::reset_all`] succeeded (enabled routes need
+    /// forwarding). Holds the reconcile lock throughout.
+    pub async fn reset_forwarding(&self) -> CategoryResult {
+        const UNKNOWN: &str = "original values unknown; left as is";
+        let category = ResetCategory::Forwarding;
+        let mut out = Outcome::default();
+        let mut applied = self.applied.lock().await;
+
+        let record = lock(&self.store).read_sysctl_original();
+        let (ip_forward, rp_filter) = match record {
+            Err(e) => {
+                out.problem(format!("could not read the original values: {e}"));
+                return out.into_result(category);
+            }
+            Ok(None) => return CategoryResult::skipped(category, UNKNOWN),
+            Ok(Some(SysctlOriginal::Unknown)) => {
+                let removed = lock(&self.store).remove_sysctl_original();
+                return match removed {
+                    Ok(()) => CategoryResult::skipped(category, UNKNOWN),
+                    Err(e) => CategoryResult::skipped(category, format!("{UNKNOWN}; {e}")),
+                };
+            }
+            Ok(Some(SysctlOriginal::Known {
+                ip_forward,
+                rp_filter,
+            })) => (ip_forward, rp_filter),
+        };
+        if let Err(e) = restore_sysctl_args(ip_forward, rp_filter) {
+            out.problem(e.to_string());
+            return out.into_result(category);
+        }
+        if let Err(e) = self.backend.restore_forwarding(ip_forward, rp_filter).await {
+            out.problem(format!("could not restore the original values: {e}"));
+            return out.into_result(category);
+        }
+        applied.forwarding = false;
+        applied.failed_forwarding = None;
+        out.removed_one();
+        out.note(format!(
+            "restored net.ipv4.ip_forward={ip_forward}, net.ipv4.conf.all.rp_filter={rp_filter}"
+        ));
+        if let Err(e) = lock(&self.store).remove_sysctl_original() {
+            out.problem(e.to_string());
+        }
+        drop(applied);
+        out.into_result(category)
     }
 
     /// Reconcile after an API change; its error is already recorded in the

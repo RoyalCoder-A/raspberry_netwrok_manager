@@ -1,6 +1,6 @@
 ---
 name: deploy-pi
-description: Build the rpi-netmgr backend on this machine and deploy it to a Raspberry Pi over SSH (systemd service under /opt/rpi-netmgr), or roll it back. Load whenever the user asks to deploy, install, ship, update, redeploy or roll back the backend/server on the Pi.
+description: Build the rpi-netmgr backend on this machine and deploy it to a Raspberry Pi over SSH (systemd service under /opt/rpi-netmgr), roll it back, or uninstall it. Load whenever the user asks to deploy, install, ship, update, redeploy, roll back or uninstall/remove the backend/server on the Pi.
 ---
 # Skill: Deploy the backend to a Raspberry Pi
 
@@ -10,7 +10,7 @@ Builds `rpi-netmgr-server` for `linux/arm64` in Docker on this machine (the "sou
 
 Use the **question tool** to ask for the Pi's **SSH user** and **host** (hostname or IPv4). **Never assume them**, even if they appear in docs, plans or earlier sessions. You may offer previously used values as options, but the user must pick or type them.
 - User must match `^[a-z_][a-z0-9_-]*$`. Host: letters, digits, dots and hyphens only (no IPv6, no port). If the input doesn't match, ask again instead of "fixing" it.
-- Ask whether it's a normal deploy or a **rollback** if the request is ambiguous.
+- Ask whether it's a normal deploy, a **rollback** or an **uninstall** (section "Uninstall") if the request is ambiguous.
 
 ## 2. Preflight (quick checks before running)
 
@@ -30,14 +30,16 @@ Set `RPI_NETMGR_PORT=<port>` only if the Pi's `BIND_ADDR` uses a port other than
 
 | Code | Meaning | Action |
 |---|---|---|
-| 0 | Deployed and healthy | Report success, the release and the health JSON |
-| 2 | Bad arguments / invalid user or host | Ask the user again |
-| 3 | **One-time bootstrap needed** (helper missing, sudoers missing, or helper changed) | See step 4 |
+| 0 | Deployed and healthy (or uninstalled) | Report success, the release and the health JSON (uninstall: the step summary) |
+| 1 | Unexpected error; during uninstall also: the SSH connection dropped | Show the output. Uninstall: see "Uninstall" |
+| 2 | Bad arguments / invalid user or host / `--uninstall` without `--yes` | Ask the user again |
+| 3 | **One-time bootstrap needed** (helper missing, sudoers missing, or helper changed; for uninstall: helper older than the local one) | See step 4 (uninstall: see "Uninstall") |
 | 4 | Preflight failed | See Troubleshooting |
 | 5 | Build failed | Show the cargo error. Run `cd backend && cargo build` to reproduce |
 | 6 | Upload failed | Check connectivity and disk space on the Pi (`df -h ~`) |
-| 7 | Install/rollback failed on the Pi | The helper printed the journal and restored the previous release. Show the journal lines and diagnose |
+| 7 | Install/rollback failed on the Pi; for uninstall: **the uninstall did not run** (sudo refused, another helper run holds the lock, early helper error) | Install/rollback: the helper printed the journal and restored the previous release; show the journal lines and diagnose. Uninstall: show the error; nothing (or almost nothing) was removed and the helper is still there, so fix the cause (e.g. wait for the other run, re-run the bootstrap if sudo refuses) and retry after confirming again |
 | 8 | Health check failed | See Troubleshooting |
+| 9 | Uninstall finished with errors (helper exit 3) | The helper ran every step and printed a per-step summary. Show the `FAILED` lines; the user fixes them by hand (the helper and sudoers rule are already gone, so don't retry `--uninstall`) |
 
 ## 4. One-time bootstrap (exit code 3)
 
@@ -45,7 +47,7 @@ It needs the user's **sudo password**, so **you must not run it**. Ask the user 
 ```sh
 ssh -t <user>@<host> 'sudo bash ~/rpi-netmgr-staging/pi-bootstrap.sh'
 ```
-It installs the root-owned helper `/usr/local/sbin/rpi-netmgr-install`, `/etc/rpi-netmgr-deploy.conf` and a sudoers rule (`/etc/sudoers.d/rpi-netmgr`) that allows only that helper with exactly `""`, `--rollback` or `--version`. Then it performs the install. After they confirm it ran, re-run `deploy.sh` to verify (a redeploy is harmless).
+It installs the root-owned helper `/usr/local/sbin/rpi-netmgr-install`, `/etc/rpi-netmgr-deploy.conf` and a sudoers rule (`/etc/sudoers.d/rpi-netmgr`) that allows only that helper with exactly `""`, `--rollback`, `--uninstall` or `--version`. Then it performs the install. After they confirm it ran, re-run `deploy.sh` to verify (a redeploy is harmless).
 
 ## 5. BLE PIN (first install only)
 
@@ -62,7 +64,7 @@ On the very first install the helper creates `/etc/rpi-netmgr.env` with a random
 | `/etc/rpi-netmgr.env` | root 0600 | `BLE_PIN=…` (+ optional settings). Created once, never overwritten. |
 | `/usr/local/sbin/rpi-netmgr-install` | root 0755 | Install helper, the only thing sudoers allows |
 | `/etc/rpi-netmgr-deploy.conf` | root 0644 | Records the staging dir path (set by bootstrap from `SUDO_USER`) |
-| `/etc/sudoers.d/rpi-netmgr` | root 0440 | `<user> ALL=(root) NOPASSWD: /usr/local/sbin/rpi-netmgr-install ""`, `… --rollback`, `… --version` |
+| `/etc/sudoers.d/rpi-netmgr` | root 0440 | `<user> ALL=(root) NOPASSWD: /usr/local/sbin/rpi-netmgr-install ""`, `… --rollback`, `… --uninstall`, `… --version` |
 
 On the source machine, the build output is `backend/target/linux-arm64/release/rpi-netmgr-server`.
 
@@ -70,6 +72,23 @@ On the source machine, the build output is `backend/target/linux-arm64/release/r
 
 - **Automatic:** if any activation step fails (unit install, env file, `daemon-reload`, `enable`) or the new release doesn't stay active, the helper switches `current` and the unit back to the previous release and deletes the failed one. `deploy.sh` then exits 7.
 - **Manual:** `backend/deploy/deploy.sh <user>@<host> --rollback` points `current` at the release before it and restarts the service. Each rollback goes one release further back. Only 3 releases are kept.
+
+## Uninstall
+
+Removes the backend from the Pi completely. It first runs the full reset (`rpi-netmgr-server reset --all`: routes, hotspots, VPNs, freed interfaces, Wi-Fi networks joined through the app, forwarding sysctls if their original is known). Then it deletes the service, `/opt/rpi-netmgr`, `/var/lib/rpi-netmgr` (API token, VPN configs and credentials, hotspot and route state), `/etc/rpi-netmgr.env` (BLE PIN), the staging dir, `/run/rpi-netmgr`, the sudoers rule, the deploy config and the helper itself (last). It does **not** remove the Bluetooth bonds of paired phones (the README explains how to remove them by hand). It doesn't build, upload or health-check.
+
+1. Ask for user and host as in step 1. Docker isn't needed.
+2. **Confirm with the question tool before running it, every time.** The question must name the exact `<user>@<host>` and say that everything is deleted and can't be undone, including the VPN configs, the API token and the BLE PIN, and that the app's routes, hotspots, VPNs and Wi-Fi networks are reset. Run it only if the user explicitly picks the confirm option. Earlier approvals (e.g. for a deploy) don't count.
+3. Optional: `backend/deploy/deploy.sh <user>@<host> --uninstall` (without `--yes`) only prints what would be removed and exits 2.
+4. Run from the repo root (the reset can take up to ~3 minutes; use a long timeout):
+   ```sh
+   backend/deploy/deploy.sh <user>@<host> --uninstall --yes
+   ```
+- **Exit 0:** report the helper's step summary.
+- **Exit 9 (uninstall finished with errors):** every step still ran. Show the `FAILED` summary lines. The helper and sudoers rule are gone by then, so the user fixes the rest by hand with `ssh -t <user>@<host> sudo …`. A failed reset leaves the app's network changes in place. The helper runs the reset only with a binary that has the reset mode (the current release, else the newest release that has it). If none has it ("binary has no reset mode; nothing was reset"), no binary is started. The reset runs as the transient unit `rpi-netmgr-uninstall-reset.service` with the service's env file and a 180 s limit.
+- **Exit 7:** the uninstall did not run (see the table). Fix the cause, confirm again, retry.
+- **Exit 3:** the helper on the Pi is older than the local one (or missing) and can't uninstall. `--uninstall` uploads nothing, so first run a normal deploy (`deploy.sh <user>@<host>`): it uploads the current helper and, if needed, exits 3 with the bootstrap command. The user runs the bootstrap (step 4); it also (re)installs the backend. Then confirm again and run the uninstall.
+- **Exit 1 with "lost the SSH connection":** the reset may have removed the Wi-Fi network the SSH session ran over. The helper keeps going on the Pi. Ask the user to check by hand once the Pi is reachable again.
 
 ## Logs and status
 

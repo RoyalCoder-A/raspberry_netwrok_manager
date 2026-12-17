@@ -21,7 +21,9 @@
 use std::net::Ipv4Addr;
 
 use rpi_netmgr_core::hotspot::{HotspotProfile, LinkState, profile_id};
-use rpi_netmgr_core::wifi::{ConnectErrorCode, InterfaceState};
+use rpi_netmgr_core::wifi::{
+    APP_PROFILE_TAG_KEY, APP_PROFILE_TAG_VALUE, ConnectErrorCode, InterfaceState, app_profile_id,
+};
 
 #[cfg(target_os = "linux")]
 pub use dbus::NmBackend;
@@ -250,6 +252,9 @@ pub struct ProfileInfo {
     /// Whether the profile is currently active on a *different* device.
     /// Activating it here would move it and disconnect that device.
     pub active_elsewhere: bool,
+    /// Whether `user.data` holds exactly
+    /// [`APP_PROFILE_TAG_KEY`]`=`[`APP_PROFILE_TAG_VALUE`].
+    pub tagged: bool,
 }
 
 impl ProfileInfo {
@@ -257,17 +262,69 @@ impl ProfileInfo {
         self.iface.as_deref().filter(|s| !s.is_empty())
     }
 
-    /// Whether this is a client (infrastructure) Wi-Fi profile for `ssid`
-    /// usable on `iface` (bound to it, or not bound to any interface).
-    pub fn matches(&self, ssid: &str, iface: &str) -> bool {
+    /// Whether this is a client (infrastructure) Wi-Fi profile.
+    fn is_wifi_client(&self) -> bool {
         self.kind.as_deref() == Some(WIRELESS_TYPE)
-            && self.ssid.as_deref() == Some(ssid.as_bytes())
             && matches!(
                 self.mode.as_deref(),
                 None | Some("") | Some("infrastructure")
             )
+    }
+
+    /// Whether this is a client (infrastructure) Wi-Fi profile for `ssid`
+    /// usable on `iface` (bound to it, or not bound to any interface).
+    pub fn matches(&self, ssid: &str, iface: &str) -> bool {
+        self.is_wifi_client()
+            && self.ssid.as_deref() == Some(ssid.as_bytes())
             && self.bound_iface().is_none_or(|b| b == iface)
     }
+}
+
+/// `user` setting section and its `data` key (`a{ss}`, NetworkManager ≥ 1.8).
+pub const USER_SETTING: &str = "user";
+/// See [`USER_SETTING`].
+pub const USER_DATA: &str = "data";
+
+/// Whether a `user.data` dictionary carries the app's tag (exact key and
+/// value).
+pub fn has_app_tag<'a>(data: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    data.into_iter()
+        .any(|(k, v)| k == APP_PROFILE_TAG_KEY && v == APP_PROFILE_TAG_VALUE)
+}
+
+/// If `p` is a Wi-Fi client profile the app created, its SSID (lossy UTF-8
+/// for display) and bound interface: a client (infrastructure) wireless
+/// profile that is either tagged ([`ProfileInfo::tagged`]) or bound to an
+/// interface with `connection.id` exactly [`app_profile_id`]`(ssid, iface)`
+/// for its own (UTF-8) SSID. AP profiles, other types, unbound untagged
+/// profiles and anything else are never matched.
+pub fn app_profile_match(p: &ProfileInfo) -> Option<(String, Option<String>)> {
+    if !p.is_wifi_client() {
+        return None;
+    }
+    let ssid = p.ssid.as_deref()?;
+    let iface = p.bound_iface();
+    let by_old_id = || {
+        let (Some(id), Some(iface), Ok(ssid)) = (p.id.as_deref(), iface, std::str::from_utf8(ssid))
+        else {
+            return false;
+        };
+        id == app_profile_id(ssid, iface)
+    };
+    (p.tagged || by_old_id()).then(|| {
+        (
+            String::from_utf8_lossy(ssid).into_owned(),
+            iface.map(str::to_owned),
+        )
+    })
+}
+
+/// The interface of a hotspot profile id [`profile_id`]`(iface)`
+/// (`rpi-netmgr-hotspot-<iface>`), if `id` has that form with a non-empty
+/// suffix. The name is not validated here (the hotspot service does that).
+pub fn ap_profile_iface(id: &str) -> Option<&str> {
+    id.strip_prefix(profile_id("").as_str())
+        .filter(|s| !s.is_empty())
 }
 
 /// Picks the saved profile to reuse for `ssid` on `iface`: one bound to
@@ -312,6 +369,8 @@ pub enum SettingValue {
     StrList(Vec<String>),
     /// `aa{sv}` IPv4 `address-data`: `(address, prefix)` pairs.
     Addresses(Vec<(String, u32)>),
+    /// `a{ss}` (e.g. `user.data`).
+    StrDict(Vec<(String, String)>),
 }
 
 /// `(section, [(key, value)])` pairs of a connection profile.
@@ -323,8 +382,10 @@ pub struct NewProfileSecurity<'a> {
     pub psk: &'a str,
 }
 
-/// Settings of a new interface-bound, autoconnecting client profile.
-/// NetworkManager completes the rest (uuid, …) in `AddAndActivateConnection`.
+/// Settings of a new interface-bound, autoconnecting client profile, tagged
+/// as created by the app (`user.data` [`APP_PROFILE_TAG_KEY`]`=`
+/// [`APP_PROFILE_TAG_VALUE`], see [`is_app_profile`]). NetworkManager
+/// completes the rest (uuid, …) in `AddAndActivateConnection`.
 pub fn new_profile_settings(
     iface: &str,
     ssid: &str,
@@ -336,7 +397,7 @@ pub fn new_profile_settings(
             "connection",
             vec![
                 ("type", Str(WIRELESS_TYPE.into())),
-                ("id", Str(format!("{ssid} ({iface})"))),
+                ("id", Str(app_profile_id(ssid, iface))),
                 ("interface-name", Str(iface.into())),
                 ("autoconnect", Bool(true)),
             ],
@@ -350,6 +411,16 @@ pub fn new_profile_settings(
         ),
         ("ipv4", vec![("method", Str("auto".into()))]),
         ("ipv6", vec![("method", Str("auto".into()))]),
+        (
+            USER_SETTING,
+            vec![(
+                USER_DATA,
+                StrDict(vec![(
+                    APP_PROFILE_TAG_KEY.into(),
+                    APP_PROFILE_TAG_VALUE.into(),
+                )]),
+            )],
+        ),
     ];
     if let Some(sec) = security {
         settings.push((
@@ -483,7 +554,7 @@ pub fn is_settings_path(path: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 mod dbus {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard};
     use std::time::Duration;
 
@@ -493,8 +564,8 @@ mod dbus {
         Error, Result,
         hotspot::{HotspotProfile, LinkState, profile_id},
         wifi::{
-            BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest, Connected,
-            Interface, InterfaceKind, WifiBackend, WifiNetwork,
+            AppProfile, BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest,
+            Connected, Interface, InterfaceKind, WifiBackend, WifiNetwork,
         },
     };
     use tokio::sync::Mutex;
@@ -507,10 +578,11 @@ mod dbus {
 
     use super::{
         Activation, ActivationTracker, DEVICE_TYPE_ETHERNET, DEVICE_TYPE_WIFI, ERR_NOT_ACTIVE,
-        NewProfileSecurity, ProfileInfo, ProfileSettings, SettingValue, active_state,
-        ap_link_state, ap_profile_settings, ap_requires_password, choose_profile, first_ipv4,
-        hotspot_profile_indexes, interface_state, is_active_device_state, is_settings_path,
-        is_uuid, key_mgmt, new_profile_settings, signal_percent, ssid_from_bytes, stale_profiles,
+        NewProfileSecurity, ProfileInfo, ProfileSettings, SettingValue, USER_DATA, USER_SETTING,
+        active_state, ap_link_state, ap_profile_iface, ap_profile_settings, ap_requires_password,
+        app_profile_match, choose_profile, first_ipv4, has_app_tag, hotspot_profile_indexes,
+        interface_state, is_active_device_state, is_settings_path, is_uuid, key_mgmt,
+        new_profile_settings, signal_percent, ssid_from_bytes, stale_profiles,
     };
 
     const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
@@ -531,6 +603,9 @@ mod dbus {
         )]
         pub trait NetworkManager {
             fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+
+            #[zbus(property(emits_changed_signal = "false"))]
+            fn active_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
 
             fn activate_connection(
                 &self,
@@ -1153,6 +1228,11 @@ mod dbus {
                                     })
                                     .collect::<Vec<HashMap<&str, Variant<'_>>>>(),
                             ),
+                            SettingValue::StrDict(d) => Variant::from(
+                                d.iter()
+                                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                                    .collect::<HashMap<&str, &str>>(),
+                            ),
                         };
                         (*key, v)
                     })
@@ -1376,6 +1456,12 @@ mod dbus {
             .get_mut(super::WIRELESS_TYPE)
             .and_then(|m| m.remove("ssid"))
             .and_then(|v| Vec::<u8>::try_from(v).ok());
+        // `user.data` is `a{ss}`; anything else counts as untagged.
+        let tagged = s
+            .get_mut(USER_SETTING)
+            .and_then(|m| m.remove(USER_DATA))
+            .and_then(|v| HashMap::<String, String>::try_from(v).ok())
+            .is_some_and(|data| has_app_tag(data.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
         ProfileInfo {
             id,
             uuid,
@@ -1384,6 +1470,80 @@ mod dbus {
             ssid,
             mode,
             active_elsewhere: false,
+            tagged,
+        }
+    }
+
+    /// Settings paths of every active connection that is activating,
+    /// activated or deactivating (anything not yet `DEACTIVATED`). Active
+    /// connections that vanish mid-read are skipped; any other error fails
+    /// the whole call, so a profile in use is never mistaken for an unused
+    /// one.
+    async fn active_settings(conn: &Connection) -> zbus::Result<HashSet<String>> {
+        let nm = proxy_at!(NetworkManagerProxy, conn, NM_PATH).await?;
+        let paths = nm.active_connections().await?;
+        let reads = paths.into_iter().map(|path| async move {
+            let read = async {
+                let ac = proxy_at!(ActiveConnectionProxy, conn, path).await?;
+                Ok::<_, zbus::Error>((ac.connection().await?, ac.state().await?))
+            };
+            match read.await {
+                Ok((settings, state))
+                    if settings.as_str() != NO_OBJECT && state < active_state::DEACTIVATED =>
+                {
+                    Ok(Some(settings.as_str().to_owned()))
+                }
+                Ok(_) => Ok(None),
+                Err(e) if is_gone(&e) => Ok(None),
+                Err(e) => Err(e),
+            }
+        });
+        let mut out = HashSet::new();
+        for res in join_all(reads).await {
+            if let Some(path) = res? {
+                out.insert(path);
+            }
+        }
+        Ok(out)
+    }
+
+    impl NmBackend {
+        /// See [`WifiBackend::app_profiles`]: saved profiles matched by
+        /// [`app_profile_match`], each with whether it is active now.
+        async fn app_profiles_impl(&self) -> Result<Vec<AppProfile>> {
+            self.with_conn(|conn| async move {
+                let profiles = saved_profiles(&conn).await?;
+                let active = active_settings(&conn).await?;
+                Ok(profiles
+                    .into_iter()
+                    .filter(|(path, _)| is_settings_path(path.as_str()))
+                    .filter_map(|(path, info)| {
+                        let (ssid, iface) = app_profile_match(&info)?;
+                        Some(AppProfile {
+                            active: active.contains(path.as_str()),
+                            conn: ConnRef::new(path.as_str()),
+                            iface,
+                            ssid,
+                        })
+                    })
+                    .collect())
+            })
+            .await
+        }
+
+        /// Interfaces with a saved `rpi-netmgr-hotspot-<iface>` profile
+        /// (sorted, deduplicated; names are validated by the caller).
+        pub(crate) async fn ap_profile_ifaces(&self) -> Result<Vec<String>> {
+            self.with_conn(|conn| async move {
+                let ifaces: BTreeSet<String> = saved_profiles(&conn)
+                    .await?
+                    .iter()
+                    .filter_map(|(_, info)| ap_profile_iface(info.id.as_deref()?))
+                    .map(str::to_owned)
+                    .collect();
+                Ok(ifaces.into_iter().collect())
+            })
+            .await
         }
     }
 
@@ -1802,6 +1962,10 @@ mod dbus {
 
         fn disconnect<'a>(&'a self, iface: &'a str) -> BoxFuture<'a, Result<()>> {
             Box::pin(self.disconnect_impl(iface))
+        }
+
+        fn app_profiles(&self) -> BoxFuture<'_, Result<Vec<AppProfile>>> {
+            Box::pin(self.app_profiles_impl())
         }
     }
 }

@@ -297,6 +297,7 @@ const String _noHttpText =
 /// own message where it explains the problem (invalid field, conflict);
 /// those never contain the password.
 String hotspotErrorText(PiApiException e) {
+  if (isResetInProgress(e)) return resetInProgressText;
   final lower = e.message.toLowerCase();
   return switch (e.kind) {
     PiApiErrorKind.unauthorized =>
