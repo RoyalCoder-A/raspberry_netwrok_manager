@@ -1,3 +1,4 @@
+import 'package:flutter/semantics.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../ble/pi_discovery.dart';
@@ -14,6 +15,7 @@ import '../dashboard/dashboard_page.dart';
 import 'large_app_bar.dart';
 import 'pi_list_controller.dart';
 import 'pi_row.dart';
+import 'remove_pi_dialog.dart';
 
 /// Start screen: the saved Pis and whether each one is in BLE range.
 class PiListPage extends StatefulWidget {
@@ -46,6 +48,7 @@ class _PiListPageState extends State<PiListPage> {
   late final PiListController _controller = PiListController(
     repository: widget.repository,
     scanner: widget.scanner,
+    secrets: widget.secrets,
   );
 
   @override
@@ -71,7 +74,8 @@ class _PiListPageState extends State<PiListPage> {
   /// Runs [visit] with presence scanning stopped, then reloads. Ignored while
   /// another visit is in progress.
   Future<void> _visit(Future<void> Function() visit) async {
-    if (_navigating) return;
+    // A reload during a removal could bring the removed Pi back.
+    if (_navigating || _removing) return;
     _navigating = true;
     try {
       // Let the presence scan fully stop first: a late stopScan would end
@@ -104,6 +108,38 @@ class _PiListPageState extends State<PiListPage> {
     );
     await link.disconnect();
   });
+
+  /// True from opening the remove dialog until that removal has finished
+  /// (or was cancelled). Blocks a second removal and Add Pi / Manage.
+  bool _removing = false;
+
+  /// Asks to remove [pi]. True only when the user confirmed; then
+  /// [_removing] stays set until [_remove] has run.
+  Future<bool> _confirmRemove(Pi pi) async {
+    if (_navigating || _removing) return false;
+    _removing = true;
+    var confirmed = false;
+    try {
+      confirmed = await RemovePiDialog.show(context, name: pi.name);
+    } finally {
+      if (!confirmed) _removing = false;
+    }
+    return confirmed;
+  }
+
+  /// Removes a confirmed [pi] and clears [_removing].
+  Future<void> _remove(Pi pi) async {
+    try {
+      await _controller.remove(pi);
+    } finally {
+      _removing = false;
+    }
+  }
+
+  /// The screen reader path: same confirm-then-remove flow as a swipe.
+  Future<void> _confirmAndRemove(Pi pi) async {
+    if (await _confirmRemove(pi)) await _remove(pi);
+  }
 
   // Always reload afterwards: a Pi may have been saved even if the page
   // didn't return it.
@@ -176,11 +212,38 @@ class _PiListPageState extends State<PiListPage> {
                     child: KeelList(
                       children: [
                         for (final pi in c.pis)
-                          PiRow(
+                          Dismissible(
                             key: ValueKey(pi.id),
-                            pi: pi,
-                            status: c.statusOf(pi),
-                            onManage: () => _openManage(pi),
+                            direction: DismissDirection.horizontal,
+                            background: const _RemoveBackground(
+                              alignment: AlignmentDirectional.centerStart,
+                            ),
+                            secondaryBackground: const _RemoveBackground(
+                              alignment: AlignmentDirectional.centerEnd,
+                            ),
+                            confirmDismiss: (_) => _confirmRemove(pi),
+                            onDismissed: (_) => _remove(pi),
+                            child: Semantics(
+                              // Own node per row, so the Remove action stays
+                              // on this row instead of merging upwards.
+                              container: true,
+                              customSemanticsActions: {
+                                CustomSemanticsAction(
+                                  label: 'Remove ${pi.name}',
+                                ): () =>
+                                    _confirmAndRemove(pi),
+                              },
+                              // The row itself is transparent; keep the
+                              // swipe background from showing through it.
+                              child: ColoredBox(
+                                color: KeelPalette.of(context).surface,
+                                child: PiRow(
+                                  pi: pi,
+                                  status: c.statusOf(pi),
+                                  onManage: () => _openManage(pi),
+                                ),
+                              ),
+                            ),
                           ),
                       ],
                     ),
@@ -235,6 +298,32 @@ class ScannerFailureNotice extends StatelessWidget {
   Widget build(BuildContext context) {
     final (title, body) = copyFor(reason);
     return KeelNotice(tone: KeelTone.warning, title: title, body: body);
+  }
+}
+
+/// Danger fill with a delete icon on the side a row swipe reveals.
+class _RemoveBackground extends StatelessWidget {
+  const _RemoveBackground({required this.alignment});
+
+  final AlignmentGeometry alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KeelPalette.of(context);
+    return ColoredBox(
+      color: p.danger,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: KeelSpace.s6),
+        child: Align(
+          alignment: alignment,
+          child: Icon(
+            Icons.delete_sharp,
+            color: p.onDanger,
+            size: KeelSize.iconMd,
+          ),
+        ),
+      ),
+    );
   }
 }
 

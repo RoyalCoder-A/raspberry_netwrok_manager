@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../ble/presence_scanner.dart';
 import '../../data/pi_repository.dart';
+import '../../data/pi_secrets.dart';
 import '../../models/pi.dart';
 
 /// What the start screen shows for one saved Pi.
@@ -25,10 +26,15 @@ enum PiStatus {
 /// Only the newest scan counts: events of a scan that a later [rescan] or
 /// [stop] replaced are dropped.
 class PiListController extends ChangeNotifier {
-  PiListController({required this._repository, required this._scanner});
+  PiListController({
+    required this._repository,
+    required this._scanner,
+    required this._secrets,
+  });
 
   final PiRepository _repository;
   final PresenceScanner _scanner;
+  final PiSecrets _secrets;
 
   bool _loading = true;
   List<Pi> _pis = const [];
@@ -84,6 +90,37 @@ class PiListController extends ChangeNotifier {
     // The saved Pis may have changed: always start a fresh scan. Don't wait
     // for it; [rescan] joins it and [stop] ends it.
     if (_pis.isNotEmpty) unawaited(_startScan());
+  }
+
+  /// Forgets [pi]: drops it from the list at once, then deletes it from
+  /// storage along with its PIN and token. Never throws.
+  ///
+  /// The running presence scan is left alone (restarting it would add to
+  /// Android's limit of 5 scan starts per 30 s); it only can't end early
+  /// now, since it still wants the removed Pi. The next scan uses the new
+  /// list.
+  Future<void> remove(Pi pi) async {
+    if (_disposed) return;
+    // Synchronously, so a dismissed row leaves the tree right away.
+    _pis = List.unmodifiable(_pis.where((p) => p.id != pi.id));
+    _notify();
+    try {
+      await _repository.remove(pi.id);
+    } catch (e) {
+      debugPrint('PiListController: removing Pi failed: $e');
+      // Show what's actually stored again. The Pi is still saved, so keep
+      // its secrets.
+      if (!_disposed) await load();
+      return;
+    }
+    try {
+      await _secrets.deleteAll(pi.id);
+    } catch (e) {
+      // The PIN and token stay orphaned under the removed id: a re-add gets
+      // a new id, so nothing reads them again. Only the failure is logged;
+      // platform errors carry no secret values.
+      debugPrint('PiListController: deleting secrets of a Pi failed: $e');
+    }
   }
 
   /// Starts a presence scan, or joins the one already running (restarting
