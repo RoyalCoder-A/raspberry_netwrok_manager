@@ -1,17 +1,21 @@
-//! Network-stack adapters that implement [`WifiBackend`], [`VpnBackend`]
-//! and [`HotspotBackend`].
+//! Network-stack adapters that implement [`WifiBackend`], [`VpnBackend`],
+//! [`HotspotBackend`] and [`RoutingBackend`].
 //!
 //! On Linux the server drives NetworkManager ([`nm::NmBackend`]), systemd
-//! ([`systemd::SystemdBackend`]) and, for hotspots, both plus wpa_supplicant
-//! ([`hotspot::NmHotspotBackend`]) over the system D-Bus. Other platforms
-//! get [`UnavailableBackend`], [`UnavailableVpnBackend`] and
-//! [`UnavailableHotspotBackend`], so the server still builds and runs for
-//! development.
+//! ([`systemd::SystemdBackend`]), for hotspots both plus wpa_supplicant
+//! ([`hotspot::NmHotspotBackend`]) over the system D-Bus, and for policy
+//! routes systemd oneshot units (`routing::SystemdRouting`). Other platforms
+//! get [`UnavailableBackend`], [`UnavailableVpnBackend`],
+//! [`UnavailableHotspotBackend`] and [`UnavailableRoutingBackend`], so the
+//! server still builds and runs for development.
 
 pub mod hotspot;
 pub mod nm;
+pub mod routing;
 pub mod systemd;
 
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +23,7 @@ use std::time::Duration;
 use rpi_netmgr_core::{
     Error, Result,
     hotspot::{HotspotBackend, HotspotProfile, Lease, LinkState, MacAddr},
+    routing::RoutingBackend,
     vpn::{UnitState, VpnBackend},
     wifi::{
         BoxFuture, ConnRef, ConnectErrorCode, ConnectFailure, ConnectRequest, Connected, Interface,
@@ -193,5 +198,54 @@ impl HotspotBackend for UnavailableHotspotBackend {
 
     fn firewall_available(&self) -> bool {
         false
+    }
+}
+
+/// The policy-routing backend for this platform.
+pub fn routing_backend() -> Arc<dyn RoutingBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(routing::SystemdRouting::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(UnavailableRoutingBackend)
+    }
+}
+
+/// A routing backend for platforms without systemd and nftables: the tools
+/// count as not installed, every load fails with [`Error::Unavailable`] and
+/// there are no gateways. Routes can still be stored, listed, reordered and
+/// deleted for development.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub struct UnavailableRoutingBackend;
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+const ROUTING_UNAVAILABLE: &str = "policy routes are only supported on Linux";
+
+impl RoutingBackend for UnavailableRoutingBackend {
+    fn apply_ip<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(ROUTING_UNAVAILABLE.into())) })
+    }
+
+    fn apply_nft<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(ROUTING_UNAVAILABLE.into())) })
+    }
+
+    fn enable_forwarding(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(ROUTING_UNAVAILABLE.into())) })
+    }
+
+    fn forwarding_enabled(&self) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn tools_available(&self) -> bool {
+        false
+    }
+
+    fn default_gateways(&self) -> BoxFuture<'_, Result<HashMap<String, Ipv4Addr>>> {
+        Box::pin(async { Ok(HashMap::new()) })
     }
 }

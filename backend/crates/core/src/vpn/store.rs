@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_CONFIGS, validate_name, validate_proxy_host, validate_secret_field};
+use super::sanitize::sanitize;
+use super::{MAX_CONFIGS, generate, validate_name, validate_proxy_host, validate_secret_field};
 use crate::fsutil::{
     LoadWarning, create_private_dir, ensure_private_dir, remove_dir_if_exists,
     remove_file_if_exists, write_atomically,
@@ -98,8 +99,13 @@ impl VpnStore {
     /// `openvpn.conf` refers to files by absolute path). Never fails: a
     /// missing index is an empty store without a warning; an unreadable or
     /// corrupt index is an empty store plus a [`LoadWarning`]; invalid or
-    /// duplicate entries are dropped with a warning. Nothing is written.
-    /// Blocking I/O (one small read).
+    /// duplicate entries are dropped with a warning.
+    ///
+    /// Then every stored config's `openvpn.conf` is regenerated from its
+    /// `source.ovpn`, so configs stored by an older version get the current
+    /// server-owned tail. A file is only rewritten if its content differs;
+    /// configs that can't be regenerated keep their file and are reported in
+    /// the warning. Blocking I/O (small reads, rare writes).
     pub fn load(dir: impl Into<PathBuf>) -> (Self, Option<LoadWarning>) {
         let dir = dir.into();
         let dir = std::path::absolute(&dir).unwrap_or(dir);
@@ -112,8 +118,48 @@ impl VpnStore {
                 Some(format!("could not read file ({e}); treating as empty")),
             ),
         };
-        let warning = warning.map(|w| LoadWarning::new(format!("{}: {w}", path.display())));
-        (Self { dir, entries }, warning)
+        let store = Self { dir, entries };
+        let mut notes: Vec<String> = warning.into_iter().collect();
+        let failed = store.regenerate_confs();
+        if !failed.is_empty() {
+            let ids: Vec<String> = failed.iter().map(u8::to_string).collect();
+            notes.push(format!(
+                "could not regenerate openvpn.conf of config(s) {}",
+                ids.join(", ")
+            ));
+        }
+        let warning = (!notes.is_empty())
+            .then(|| LoadWarning::new(format!("{}: {}", path.display(), notes.join("; "))));
+        (store, warning)
+    }
+
+    /// Regenerates `<id>/openvpn.conf` of every entry (written only when it
+    /// changed). Returns the ids that failed.
+    fn regenerate_confs(&self) -> Vec<u8> {
+        let mut failed = Vec::new();
+        for entry in self.entries.values() {
+            let id = entry.id;
+            let ok = (|| {
+                let sanitized = sanitize(&self.read_source(id).ok()?).ok()?;
+                let conf = generate(
+                    self,
+                    id,
+                    &sanitized,
+                    entry.username.is_some(),
+                    entry.proxy.as_ref(),
+                )
+                .ok()?;
+                let path = self.file(id, CONF_FILE);
+                if fs::read_to_string(&path).ok().as_deref() != Some(conf.as_str()) {
+                    write_atomically(&path, conf.as_bytes()).ok()?;
+                }
+                Some(())
+            })();
+            if ok.is_none() {
+                failed.push(id);
+            }
+        }
+        failed
     }
 
     /// The (absolute) storage directory.

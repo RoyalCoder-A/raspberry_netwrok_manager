@@ -12,6 +12,7 @@ use rpi_netmgr_core::{
     ServiceInfo,
     discovery::current_net_info,
     hotspot::{Client, Hotspot, HotspotList, HotspotRequest, MacAddr},
+    routing::{self, ReorderRequest, Route, RouteList, RouteRequest},
     vpn::{self, CreateVpn, Created, UpdateVpn, VpnConfig, VpnList},
     wifi::{ConnectRequest, InterfaceStatus, Operation, WifiNetwork},
 };
@@ -66,6 +67,27 @@ fn api_v1(state: AppState) -> Router<AppState> {
             "/hotspot/{iface}/clients/{mac}/unblock",
             post(hotspot_unblock),
         )
+        // The static `/routes/order` wins over `/routes/{id}` in axum's
+        // router (static segments match first), so `PUT /routes/order` is
+        // never parsed as an id.
+        .route(
+            "/routes",
+            get(routes_list)
+                .post(routes_create)
+                .layer(DefaultBodyLimit::max(ROUTES_BODY_LIMIT)),
+        )
+        .route(
+            "/routes/order",
+            put(routes_reorder).layer(DefaultBodyLimit::max(ROUTES_BODY_LIMIT)),
+        )
+        .route(
+            "/routes/{id}",
+            put(routes_update)
+                .delete(routes_delete)
+                .layer(DefaultBodyLimit::max(ROUTES_BODY_LIMIT)),
+        )
+        .route("/routes/{id}/enable", post(routes_enable))
+        .route("/routes/{id}/disable", post(routes_disable))
         // `route_layer`: unknown paths stay 404 instead of turning into 401.
         .route_layer(middleware::from_fn_with_state(state, require_bearer));
     Router::new().route("/health", get(health)).merge(protected)
@@ -408,6 +430,126 @@ async fn hotspot_unblock(
     let mac = mac_param(&mac)?;
     let clients = state.hotspot.unblock(&iface, mac).await?;
     Ok(Json(ClientsResponse { clients }))
+}
+
+// ---------------------------------------------------------------------------
+// Policy routes
+//
+// Over HTTP only. Core validates every request (`RouteRequest::validate`)
+// and renders the system files only from parsed values. Mutations reconcile
+// immediately; a failed reconcile still answers 2xx with the route's status
+// `error` (core swallows it). Core's mutations write `routes.json` (and on
+// reconcile `routes.ip`/`routes.nft`) inline with `fsync`, like VPN/hotspot.
+// ---------------------------------------------------------------------------
+
+/// Body limit of the routes endpoints (≤ 8 sources + 8 destinations, a
+/// name of ≤ 64 chars, or ≤ 32 ids; generous for JSON whitespace).
+const ROUTES_BODY_LIMIT: usize = 16 * 1024;
+
+/// Generic hint for malformed route bodies (never serde's message).
+const ROUTE_BODY_SHAPE: &str = "body must be a JSON object with the documented route fields";
+
+/// Generic hint for malformed `PUT /routes/order` bodies.
+const ROUTE_ORDER_SHAPE: &str = "body must be JSON: {\"ids\": [number, ...]}";
+
+/// `{"route": Route}` (POST, PUT, enable, disable).
+#[derive(Debug, Serialize)]
+struct RouteResponse {
+    route: Route,
+}
+
+/// `{"routes": [Route]}` (`PUT /routes/order`).
+#[derive(Debug, Serialize)]
+struct RoutesResponse {
+    routes: Vec<Route>,
+}
+
+/// Parses the `{id}` path segment: 1–[`routing::MAX_ROUTES`], else 404
+/// with a generic message (the segment is never echoed).
+fn route_id(raw: &str) -> Result<u8, ApiError> {
+    raw.parse::<u8>()
+        .ok()
+        .filter(|id| (1..=routing::MAX_ROUTES).contains(id))
+        .ok_or_else(|| rpi_netmgr_core::Error::NotFound("route".into()).into())
+}
+
+/// `GET /routes`: every route in list order with its status, plus whether
+/// `ip`, `nft` and `sysctl` are installed.
+async fn routes_list(State(state): State<AppState>) -> Result<Json<RouteList>, ApiError> {
+    Ok(Json(state.routes.list().await?))
+}
+
+/// `POST /routes`: appends a route. 201 `{"route"}`.
+async fn routes_create(
+    State(state): State<AppState>,
+    body: Result<Json<RouteRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, ROUTE_BODY_SHAPE)),
+    };
+    let route = state.routes.create(body).await?;
+    Ok((StatusCode::CREATED, Json(RouteResponse { route })).into_response())
+}
+
+/// `PUT /routes/{id}`: replaces a route, keeping its position. 200
+/// `{"route"}`.
+async fn routes_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<RouteRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = route_id(&id)?;
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, ROUTE_BODY_SHAPE)),
+    };
+    let route = state.routes.update(id, body).await?;
+    Ok(Json(RouteResponse { route }).into_response())
+}
+
+/// `DELETE /routes/{id}`: removes a route. 204.
+async fn routes_delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = route_id(&id)?;
+    state.routes.delete(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /routes/{id}/enable`: 200 `{"route"}`. Takes no body.
+async fn routes_enable(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RouteResponse>, ApiError> {
+    let id = route_id(&id)?;
+    let route = state.routes.set_enabled(id, true).await?;
+    Ok(Json(RouteResponse { route }))
+}
+
+/// `POST /routes/{id}/disable`: 200 `{"route"}`. Takes no body.
+async fn routes_disable(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RouteResponse>, ApiError> {
+    let id = route_id(&id)?;
+    let route = state.routes.set_enabled(id, false).await?;
+    Ok(Json(RouteResponse { route }))
+}
+
+/// `PUT /routes/order`: `{"ids":[…]}` must be a permutation of all ids.
+/// 200 `{"routes"}` in the new order.
+async fn routes_reorder(
+    State(state): State<AppState>,
+    body: Result<Json<ReorderRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, ROUTE_ORDER_SHAPE)),
+    };
+    let routes = state.routes.reorder(&body.ids).await?;
+    Ok(Json(RoutesResponse { routes }).into_response())
 }
 
 /// Generic hint for malformed `POST /wifi/{iface}/connect` bodies.

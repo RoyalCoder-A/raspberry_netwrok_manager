@@ -8,6 +8,8 @@ import '../../models/pi.dart';
 import '../../net/phone_wifi.dart';
 import '../hotspot/hotspot_controller.dart';
 import '../hotspot/hotspot_panel.dart';
+import '../routes/routes_controller.dart';
+import '../routes/routes_section.dart';
 import '../vpn/vpn_controller.dart';
 import '../vpn/vpn_section.dart';
 import '../wifi/network_picker_page.dart';
@@ -78,6 +80,12 @@ class _DashboardPageState extends State<DashboardPage> {
     refreshToken: _controller.refreshApiToken,
   );
 
+  /// Policy routes, over HTTP only (like the VPNs).
+  late final RoutesController _routes = RoutesController(
+    client: () => _controller.apiClient,
+    refreshToken: _controller.refreshApiToken,
+  );
+
   bool _pinOpen = false;
   bool _pickerOpen = false;
 
@@ -93,6 +101,7 @@ class _DashboardPageState extends State<DashboardPage> {
     _controller.removeListener(_onChanged);
     _vpn.dispose();
     _hotspot.dispose();
+    _routes.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -104,6 +113,7 @@ class _DashboardPageState extends State<DashboardPage> {
     // when the dashboard falls back to BLE.
     _vpn.sync();
     _hotspot.sync();
+    _routes.sync();
     if (c.phase == DashboardPhase.needsPin) {
       // Not over the picker: the dialog's Cancel would pop the picker
       // instead of the dashboard. Asked once the picker closes.
@@ -173,10 +183,12 @@ class _DashboardPageState extends State<DashboardPage> {
   Future<void> _unfree(String iface) =>
       _afterFreeChange(_controller.unfree(iface));
 
-  /// Reloads the dashboard and, over HTTP, the VPNs and hotspots.
+  /// Reloads the dashboard and, over HTTP, the VPNs, hotspots and routes.
   Future<void> _refresh() async {
     await _controller.refresh();
-    if (mounted) await Future.wait([_vpn.load(), _hotspot.load()]);
+    if (mounted) {
+      await Future.wait([_vpn.load(), _hotspot.load(), _routes.load()]);
+    }
   }
 
   /// Frees or unfrees [iface], then reloads the hotspots (their `state`
@@ -234,6 +246,13 @@ class _DashboardPageState extends State<DashboardPage> {
                     if (!c.networkManagerDown) ..._interfaces(status),
                     // VPNs don't need NetworkManager.
                     VpnSection(controller: _vpn),
+                    // Routes don't need NetworkManager either.
+                    RoutesSection(
+                      controller: _routes,
+                      vpn: _vpn,
+                      hotspot: _hotspot,
+                      interfaces: status.interfaces,
+                    ),
                   ] else if (c.phase != DashboardPhase.failed)
                     _Waiting(phase: c.phase),
                   const SizedBox(height: KeelSpace.s8),

@@ -36,6 +36,10 @@
 //! run one at a time (async mutex), and `nft` reads the file when it runs, so
 //! the last load always applies the latest ruleset. The unit uses
 //! `CollectMode=inactive-or-failed`, so it is unloaded after every run.
+//!
+//! Policy routes (`super::routing`) reuse [`SystemdBackend::run_oneshot`]
+//! for their three oneshot units (`ip -force -batch`, `nft -f` and
+//! `sysctl -w`), with server-generated argv only.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
@@ -350,8 +354,9 @@ mod dbus {
         /// `unit` and waits up to `timeout` for its start job. Job result
         /// [`JOB_DONE`] is success; any other result, or no result in time,
         /// is an [`Error::Command`]. `argv` travels as a typed D-Bus value
-        /// (no shell).
-        async fn run_oneshot(
+        /// (no shell). Callers serialize runs of the same unit (see
+        /// [`FirewallRunner`] and `net::routing::SystemdRouting`).
+        pub(crate) async fn run_oneshot(
             &self,
             unit: &str,
             description: &str,
@@ -397,8 +402,8 @@ mod dbus {
                     {
                         Ok(job) => job,
                         // Stopped but not yet unloaded: start the loaded
-                        // unit, which runs the same command (the file path
-                        // only depends on HOTSPOT_DIR).
+                        // unit, which runs the same command (callers'
+                        // argv only depends on their configured directory).
                         Err(e) if is_method_error(&e, ERR_UNIT_EXISTS) => {
                             match manager.start_unit(unit, "replace").await {
                                 Ok(job) => job,

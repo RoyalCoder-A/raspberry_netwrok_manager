@@ -60,6 +60,14 @@ PrivateTmp=yes
 # /var/lib/rpi-netmgr/hotspot (HOTSPOT_DIR). Clients are read from
 # /var/lib/NetworkManager/dnsmasq-<iface>.leases and /proc/net/arp (read-only
 # access, allowed by ProtectSystem=full) and from wpa_supplicant over D-Bus.
+# Policy routes work the same way too: systemd runs the transient oneshot
+# units rpi-netmgr-routes-ip.service (`/usr/sbin/ip -force -batch
+# .../routes/routes.ip`), rpi-netmgr-routes-fw.service (`/usr/sbin/nft -f
+# .../routes/routes.nft`) and rpi-netmgr-routes-sysctl.service
+# (`/usr/sbin/sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=2`)
+# outside this sandbox, so ProtectKernelTunables stays on and no
+# CAP_NET_ADMIN is needed here. Route files live in /var/lib/rpi-netmgr/routes
+# (ROUTES_DIR); gateways are read from /proc/net/route (read-only).
 CapabilityBoundingSet=
 AmbientCapabilities=
 # No /dev access needed: D-Bus is a socket under /run, bluetoothd owns HCI and

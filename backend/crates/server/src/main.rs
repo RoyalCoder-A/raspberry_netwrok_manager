@@ -12,6 +12,7 @@ use anyhow::Context;
 use rpi_netmgr_core::{
     free::FreeStore,
     hotspot::{HotspotService, HotspotStore},
+    routing::{RouteService, RouteStore},
     token::ApiToken,
     vpn::{VpnService, VpnStore},
     wifi::WifiService,
@@ -28,6 +29,15 @@ const TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bound for the reconcile before the server starts listening.
 const STARTUP_RECONCILE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often policy routes are re-rendered against the live state (a tunnel
+/// that came up is used within about this long).
+const ROUTES_INTERVAL: Duration = Duration::from_secs(5);
+/// Every this many [`ROUTES_INTERVAL`] ticks the route loop forces a reload
+/// (6 × 5 s = 30 s), which repairs an external flush.
+const ROUTES_FORCE_EVERY: u32 = 6;
+/// Upper bound for one route reconcile in the loop (snapshot plus up to
+/// three oneshot loads of `net::routing::ROUTES_JOB_TIMEOUT` each).
+const ROUTES_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -51,6 +61,13 @@ async fn main() -> anyhow::Result<()> {
         hotspot_store,
         Arc::clone(&wifi),
     ));
+    let routes_store = load_routes_store(&config).await?;
+    let routes = Arc::new(RouteService::new(
+        net::routing_backend(),
+        routes_store,
+        Arc::clone(&hotspot),
+        Arc::clone(&vpn),
+    ));
 
     // Re-apply freed interfaces (autoconnect is runtime-only in
     // NetworkManager, so it was reset by a reboot), then the enabled
@@ -62,6 +79,12 @@ async fn main() -> anyhow::Result<()> {
         reconcile_free_and_hotspot(&wifi, &hotspot, STARTUP_RECONCILE_TIMEOUT),
         reconcile_vpn(&vpn, STARTUP_RECONCILE_TIMEOUT),
     );
+    // Then the policy routes, which read the hotspot subnets and the VPN
+    // configs (forced, so rules lost in a reboot or flush are loaded again).
+    let routes_err = try_reconcile_routes(&routes, true, STARTUP_RECONCILE_TIMEOUT).await;
+    if let Some(e) = &routes_err {
+        tracing::warn!(error = %e, "applying routes failed");
+    }
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let reconcile_task = spawn_reconciler(
@@ -70,12 +93,14 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&vpn),
         stop_rx.clone(),
     );
+    let routes_task = spawn_route_loop(Arc::clone(&routes), routes_err, stop_rx.clone());
     let ble_task = spawn_ble(&config, Arc::clone(&wifi), Arc::clone(&token), stop_rx);
 
     let state = AppState {
         wifi,
         vpn,
         hotspot,
+        routes,
         token,
         bind_addr: config.bind_addr,
         ble_iface: config.ble.as_ref().and_then(|b| b.iface.clone()),
@@ -102,6 +127,12 @@ async fn main() -> anyhow::Result<()> {
         .is_err()
     {
         tracing::warn!("reconciler did not stop in time");
+    }
+    if tokio::time::timeout(TASK_SHUTDOWN_TIMEOUT, routes_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("route loop did not stop in time");
     }
 
     served?;
@@ -176,6 +207,98 @@ async fn load_hotspot_store(config: &Config) -> anyhow::Result<HotspotStore> {
         store.dir().display()
     );
     Ok(store)
+}
+
+/// Loads the stored policy routes from `ROUTES_DIR`. A missing file is an
+/// empty store; an unreadable or corrupt one is logged and treated as empty,
+/// so this only fails if the blocking task itself fails.
+async fn load_routes_store(config: &Config) -> anyhow::Result<RouteStore> {
+    let dir = config.routes_dir.clone();
+    let (store, warning) = tokio::task::spawn_blocking(move || RouteStore::load(dir))
+        .await
+        .context("routes store task failed")?;
+    if let Some(warning) = warning {
+        tracing::warn!("routes: {warning}");
+    }
+    tracing::info!(
+        routes = store.len(),
+        "routes loaded from {}",
+        store.dir().display()
+    );
+    Ok(store)
+}
+
+/// Runs one [`RouteService::reconcile`], bounded by `limit`. Returns the
+/// failure as text (`None` on success); the per-route status already carries
+/// it. On timeout the reconcile is dropped; whatever didn't finish loading
+/// is reloaded on the next call.
+async fn try_reconcile_routes(
+    routes: &RouteService,
+    force: bool,
+    limit: Duration,
+) -> Option<String> {
+    match tokio::time::timeout(limit, routes.reconcile(force)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some("timed out".into()),
+    }
+}
+
+/// Every [`ROUTES_INTERVAL`], re-renders the policy routes against the live
+/// state and loads what changed (a tunnel that came up, a gateway change);
+/// every [`ROUTES_FORCE_EVERY`]th tick the load is forced (only while a
+/// route is enabled), so an external `nft flush ruleset` or `ip rule flush`
+/// is repaired. A failure is logged only when its text differs from the last
+/// one logged (a load that keeps failing returns the same error every tick),
+/// and recovery is logged once. `last_err` is the startup reconcile's failure
+/// (already logged). Stops when `stop` turns `true` or its sender is
+/// dropped.
+fn spawn_route_loop(
+    routes: Arc<RouteService>,
+    mut last_err: Option<String>,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + ROUTES_INTERVAL,
+            ROUTES_INTERVAL,
+        );
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut tick: u32 = 0;
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = ticks.tick() => {}
+                changed = stop.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            tick = (tick + 1) % ROUTES_FORCE_EVERY;
+            let force = tick == 0;
+            let outcome = tokio::select! {
+                outcome = try_reconcile_routes(&routes, force, ROUTES_RECONCILE_TIMEOUT) => outcome,
+                _ = stop.wait_for(|stopped| *stopped) => break,
+            };
+            match outcome {
+                Some(e) if last_err.as_deref() != Some(e.as_str()) => {
+                    tracing::warn!(error = %e, "applying routes failed");
+                    last_err = Some(e);
+                }
+                Some(_) => {}
+                None => {
+                    if last_err.take().is_some() {
+                        tracing::info!("applying routes works again");
+                    }
+                }
+            }
+        }
+        tracing::debug!("route loop stopped");
+    })
 }
 
 /// Runs [`reconcile_free`], then [`reconcile_hotspot`] (it relies on the

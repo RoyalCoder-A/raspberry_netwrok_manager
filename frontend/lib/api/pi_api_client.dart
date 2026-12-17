@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/hotspot.dart';
 import '../models/network.dart';
+import '../models/route.dart';
 import '../models/vpn.dart';
 
 enum PiApiErrorKind {
@@ -130,6 +131,28 @@ abstract class PiApiClient {
     required bool blocked,
   });
 
+  /// `GET /routes`: the ordered routes with their live status and whether
+  /// the routing tools are installed.
+  Future<PolicyRouteList> listRoutes();
+
+  /// `POST /routes` (201): appends a route. Throws
+  /// [PiApiErrorKind.invalid] for a rejected field and a 409 kind for a
+  /// duplicate name or too many routes.
+  Future<PolicyRoute> createRoute(RouteRequest request);
+
+  /// `PUT /routes/{id}`: replaces a route, keeping its position.
+  Future<PolicyRoute> updateRoute(int id, RouteRequest request);
+
+  /// `DELETE /routes/{id}` (204, no body).
+  Future<void> deleteRoute(int id);
+
+  /// `POST /routes/{id}/enable` or `/disable`.
+  Future<PolicyRoute> setRouteEnabled(int id, {required bool enabled});
+
+  /// `PUT /routes/order` with `{"ids": [...]}`, a permutation of all ids.
+  /// Returns the routes in their new order.
+  Future<List<PolicyRoute>> reorderRoutes(List<int> ids);
+
   /// Releases the underlying HTTP client.
   void close();
 }
@@ -145,6 +168,7 @@ class HttpPiApiClient implements PiApiClient {
     this.vpnActionTimeout = const Duration(seconds: 15),
     this.vpnUploadTimeout = const Duration(seconds: 30),
     this.hotspotActionTimeout = const Duration(seconds: 35),
+    this.routeActionTimeout = const Duration(seconds: 35),
   });
 
   final String host;
@@ -170,6 +194,12 @@ class HttpPiApiClient implements PiApiClient {
   /// deactivation wait plus the firewall job). Longer than the server's own
   /// 30 s request timeout, so the Pi always answers first.
   final Duration hotspotActionTimeout;
+
+  /// Timeout for route changes (create, update, delete, enable, disable,
+  /// reorder): the Pi saves the change and reconciles the rules through
+  /// systemd units (sysctl, nft, ip) before answering. Longer than the
+  /// server's own 30 s request timeout, so the Pi always answers first.
+  final Duration routeActionTimeout;
   final String _token;
   final http.Client _client = http.Client();
 
@@ -363,6 +393,63 @@ class HttpPiApiClient implements PiApiClient {
     ),
     HotspotClient.listFromJson,
     timeout: hotspotActionTimeout,
+  );
+
+  @override
+  Future<PolicyRouteList> listRoutes() => _send(
+    () => _client.get(_uri(['routes']), headers: _authHeaders),
+    PolicyRouteList.fromJson,
+  );
+
+  @override
+  Future<PolicyRoute> createRoute(RouteRequest request) => _send(
+    () => _client.post(
+      _uri(['routes']),
+      headers: _jsonHeaders,
+      body: jsonEncode(request.toJson()),
+    ),
+    PolicyRoute.fromWrappedJson,
+    timeout: routeActionTimeout,
+  );
+
+  @override
+  Future<PolicyRoute> updateRoute(int id, RouteRequest request) => _send(
+    () => _client.put(
+      _uri(['routes', '$id']),
+      headers: _jsonHeaders,
+      body: jsonEncode(request.toJson()),
+    ),
+    PolicyRoute.fromWrappedJson,
+    timeout: routeActionTimeout,
+  );
+
+  @override
+  Future<void> deleteRoute(int id) => _send(
+    () => _client.delete(_uri(['routes', '$id']), headers: _authHeaders),
+    (_) {},
+    timeout: routeActionTimeout,
+  );
+
+  @override
+  Future<PolicyRoute> setRouteEnabled(int id, {required bool enabled}) => _send(
+    () => _client.post(
+      _uri(['routes', '$id', enabled ? 'enable' : 'disable']),
+      headers: _jsonHeaders,
+      body: '{}',
+    ),
+    PolicyRoute.fromWrappedJson,
+    timeout: routeActionTimeout,
+  );
+
+  @override
+  Future<List<PolicyRoute>> reorderRoutes(List<int> ids) => _send(
+    () => _client.put(
+      _uri(['routes', 'order']),
+      headers: _jsonHeaders,
+      body: jsonEncode({'ids': ids}),
+    ),
+    PolicyRoute.listFromJson,
+    timeout: routeActionTimeout,
   );
 
   @override

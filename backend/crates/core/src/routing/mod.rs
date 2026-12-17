@@ -1,0 +1,531 @@
+//! Policy routes: traffic from these sources to these destinations goes via
+//! a VPN tunnel or an uplink interface, or is blocked.
+//!
+//! - Types and validation: [`model`](self::model) ([`RouteRequest`],
+//!   [`RouteSettings`], [`Source`], [`Destination`], [`Via`], [`Ipv4Net`]).
+//! - [`RouteStore`] persists the ordered list (see [`store`](self::store)).
+//! - [`render`](self::render) turns routes + a [`Snapshot`] of the live
+//!   system into an nftables ruleset and an `ip -batch` file (pure).
+//! - [`RoutingBackend`] is the port that loads them (systemd oneshot units
+//!   on the Pi); [`RouteService`] combines everything.
+//!
+//! How it works on the Pi: route `N` (1–32) marks matching packets with
+//! fwmark `0x5200 | N` in nftables (first match wins, list order); an
+//! `ip rule` at priority `10000 + position` sends that mark to table
+//! `1000 + N`, which holds the target's default route (and an `unreachable`
+//! fallback when the kill switch is on). Forwarded marked flows get the
+//! conntrack mark [`CT_MARK`], which the hotspot isolation exempts, and are
+//! masqueraded. OpenVPN's own packets carry [`VPN_SOCKET_MARK`] and are never
+//! matched. IPv4 only.
+//!
+//! This module has no HTTP, D-Bus or async-runtime dependency.
+
+pub mod model;
+mod render;
+mod snapshot;
+mod store;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub use self::model::{
+    Destination, DestinationSpec, HOTSPOT_DESTINATION, IfaceName, Ipv4Net, ReorderRequest, Route,
+    RouteConfig, RouteList, RouteRequest, RouteSettings, RouteStatus, Source, SourceSpec, Via,
+    ViaSpec,
+};
+pub use self::render::{route_mark, route_priority, route_table};
+pub use self::snapshot::{
+    HotspotSubnet, IfaceAddr, PROC_NET_ROUTE, PROC_NET_ROUTE_MAX_BYTES, Snapshot,
+    parse_proc_net_route,
+};
+pub use self::store::{IP_FILE, NFT_FILE, ROUTES_FILE, RouteStore};
+pub use crate::fsutil::LoadWarning;
+pub use crate::hotspot::NFT_PATH;
+pub use crate::vpn::VPN_SOCKET_MARK;
+pub use crate::wifi::BoxFuture;
+
+use self::render::{PlannedStatus, render};
+use self::store::Rendered;
+use crate::hotspot::HotspotService;
+use crate::vpn::VpnService;
+use crate::{Error, Result};
+
+/// Default routes directory (`ROUTES_DIR`).
+pub const ROUTES_DIR: &str = "/var/lib/rpi-netmgr/routes";
+/// Max number of routes (ids are `1..=MAX_ROUTES`).
+pub const MAX_ROUTES: u8 = 32;
+/// Max sources / destinations per route.
+pub const MAX_SOURCES: usize = 8;
+pub const MAX_DESTINATIONS: usize = 8;
+/// Max route name length, in characters.
+pub const NAME_MAX_CHARS: usize = 64;
+
+/// fwmark base: route `N` uses `MARK_BASE | N`.
+pub const MARK_BASE: u32 = 0x5200;
+/// Mask that identifies our marks (`mark & MARK_MASK == MARK_BASE`).
+pub const MARK_MASK: u32 = 0xff00;
+/// Mask of the `ip rule` fwmark match (`fwmark 0x52NN/0xffff`).
+pub const RULE_MARK_MASK: u32 = 0xffff;
+/// Conntrack mark of flows a route allowed (exempt from hotspot isolation).
+pub const CT_MARK: u32 = 0x5252;
+/// Route `N` uses routing table `TABLE_BASE + N` (1001–1032).
+pub const TABLE_BASE: u32 = 1000;
+/// The route at list position `p` (0-based) has `ip rule` priority
+/// `PRIORITY_BASE + p` (10000–10031).
+pub const PRIORITY_BASE: u32 = 10000;
+/// Metric of the kill-switch `unreachable default` route (the largest, so
+/// it only applies when no real default exists).
+pub const UNREACHABLE_METRIC: u32 = u32::MAX;
+/// The nftables table (family `ip`) the ruleset owns.
+pub const NFT_TABLE: &str = "rpi_netmgr_routes";
+
+/// Transient oneshot unit that loads the ip batch:
+/// `[IP_PATH, "-force", "-batch", <ROUTES_DIR/routes.ip>]`.
+pub const IP_UNIT: &str = "rpi-netmgr-routes-ip.service";
+/// Transient oneshot unit that loads the ruleset:
+/// `[NFT_PATH, "-f", <ROUTES_DIR/routes.nft>]`.
+pub const FW_UNIT: &str = "rpi-netmgr-routes-fw.service";
+/// Transient oneshot unit that enables forwarding:
+/// `[SYSCTL_PATH, "-w", SYSCTL_SETTINGS…]`.
+pub const SYSCTL_UNIT: &str = "rpi-netmgr-routes-sysctl.service";
+/// The iproute2 binary.
+pub const IP_PATH: &str = "/usr/sbin/ip";
+/// The sysctl binary (procps).
+pub const SYSCTL_PATH: &str = "/usr/sbin/sysctl";
+/// Arguments of `ip` before the batch file path.
+pub const IP_ARGS: [&str; 2] = ["-force", "-batch"];
+/// Arguments of `nft` before the ruleset path.
+pub const NFT_ARGS: [&str; 1] = ["-f"];
+/// Arguments of `sysctl` (complete).
+pub const SYSCTL_ARGS: [&str; 3] = [
+    "-w",
+    "net.ipv4.ip_forward=1",
+    "net.ipv4.conf.all.rp_filter=2",
+];
+
+/// `net.ipv4.ip_forward` in procfs.
+pub const PROC_IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+/// `net.ipv4.conf.all.rp_filter` in procfs.
+pub const PROC_RP_FILTER_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
+
+/// Whether the contents of [`PROC_IP_FORWARD`] and [`PROC_RP_FILTER_ALL`]
+/// mean "forwarding on, loose reverse-path filter": `1` and `2` (surrounding
+/// whitespace ignored).
+pub fn forwarding_values_ok(ip_forward: &str, rp_filter_all: &str) -> bool {
+    ip_forward.trim() == "1" && rp_filter_all.trim() == "2"
+}
+
+// ---------------------------------------------------------------------------
+// Backend port
+// ---------------------------------------------------------------------------
+
+/// Loads the rendered files (transient systemd oneshot units on the Pi) and
+/// reads the default gateways.
+///
+/// Object-safe; use as `Arc<dyn RoutingBackend>`. Every path is generated by
+/// [`RouteService`] (never user input). [`RouteService`] runs at most one
+/// load sequence at a time, and each load must read the file when it runs.
+/// Return [`Error::Unavailable`] when systemd isn't reachable.
+pub trait RoutingBackend: Send + Sync {
+    /// Runs `ip -force -batch <path>` ([`IP_UNIT`], [`IP_PATH`],
+    /// [`IP_ARGS`]) and waits for it. A non-zero exit status is an error.
+    fn apply_ip<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<()>>;
+
+    /// Runs `nft -f <path>` ([`FW_UNIT`], [`NFT_PATH`], [`NFT_ARGS`]) and
+    /// waits for it. A failed load is an error.
+    fn apply_nft<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<()>>;
+
+    /// Runs `sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=2`
+    /// ([`SYSCTL_UNIT`], [`SYSCTL_PATH`], [`SYSCTL_ARGS`]) and waits for it.
+    fn enable_forwarding(&self) -> BoxFuture<'_, Result<()>>;
+
+    /// Whether forwarding is currently set up as [`Self::enable_forwarding`]
+    /// leaves it: [`PROC_IP_FORWARD`] reads `1` and [`PROC_RP_FILTER_ALL`]
+    /// reads `2` (see [`forwarding_values_ok`]). Used by forced reconciles
+    /// to repair an external change without re-running `sysctl` every time.
+    /// The service treats an error as "not enabled".
+    fn forwarding_enabled(&self) -> BoxFuture<'_, Result<bool>>;
+
+    /// Whether [`IP_PATH`], [`NFT_PATH`] and [`SYSCTL_PATH`] exist. Cheap and
+    /// synchronous.
+    fn tools_available(&self) -> bool;
+
+    /// Default gateway per interface: reads at most
+    /// [`PROC_NET_ROUTE_MAX_BYTES`] of [`PROC_NET_ROUTE`] and parses it with
+    /// [`parse_proc_net_route`]. A missing file means no gateways.
+    fn default_gateways(&self) -> BoxFuture<'_, Result<HashMap<String, Ipv4Addr>>>;
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+/// Locks `m`, ignoring poisoning (every critical section leaves the data
+/// consistent: the store only changes after a successful write).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the last successful loads applied (`None`: not loaded, or the last
+/// load failed), and the last failed loads.
+#[derive(Debug, Default)]
+struct Applied {
+    nft: Option<String>,
+    ip: Option<String>,
+    forwarding: bool,
+    /// Text and error of the last failed nft / ip load. The same text is
+    /// only retried on `force` (cleared on success).
+    failed_nft: Option<(String, String)>,
+    failed_ip: Option<(String, String)>,
+    /// Error of the last failed `sysctl`; only retried on `force`.
+    failed_forwarding: Option<String>,
+}
+
+/// Whether a file must be loaded: its text differs from what is loaded and
+/// it isn't the text whose load just failed (that is only retried on
+/// `force`), or `force` with ≥1 enabled route. `Err` carries the earlier
+/// error of a failed text that is not retried now.
+fn file_due(
+    applied: Option<&str>,
+    failed: Option<&(String, String)>,
+    text: &str,
+    force: bool,
+    any_enabled: bool,
+) -> std::result::Result<bool, String> {
+    let changed = applied != Some(text);
+    match failed {
+        Some((t, e)) if changed && t == text && !force => Err(e.clone()),
+        _ => Ok(changed || (force && any_enabled)),
+    }
+}
+
+/// Route management on top of a [`RoutingBackend`], a [`RouteStore`], the
+/// [`HotspotService`] and the [`VpnService`].
+///
+/// Concurrency: the store and the status map sit behind std mutexes that
+/// are never held across an `.await`. Reconciles (load sequences) are
+/// serialized by an async mutex (`futures_util::lock::Mutex`, runtime
+/// agnostic), so two loads never interleave.
+///
+/// Blocking I/O: mutations write `routes.json`, and reconciles write
+/// `routes.ip`/`routes.nft` (a few KiB) with `fsync` inline, only when the
+/// content changed.
+pub struct RouteService {
+    backend: Arc<dyn RoutingBackend>,
+    store: Mutex<RouteStore>,
+    hotspot: Arc<HotspotService>,
+    vpn: Arc<VpnService>,
+    /// Serializes reconciles; holds what is loaded.
+    applied: futures_util::lock::Mutex<Applied>,
+    /// Status and detail per route id, from the last reconcile.
+    status: Mutex<HashMap<u8, (RouteStatus, Option<String>)>>,
+}
+
+impl fmt::Debug for RouteService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteService")
+            .field("store", &*lock(&self.store))
+            .field("status", &*lock(&self.status))
+            .finish_non_exhaustive()
+    }
+}
+
+impl RouteService {
+    /// Creates the service. Call [`Self::reconcile`] afterwards (after the
+    /// hotspot and VPN reconciles) to apply the stored routes.
+    pub fn new(
+        backend: Arc<dyn RoutingBackend>,
+        store: RouteStore,
+        hotspot: Arc<HotspotService>,
+        vpn: Arc<VpnService>,
+    ) -> Self {
+        Self {
+            backend,
+            store: Mutex::new(store),
+            hotspot,
+            vpn,
+            applied: futures_util::lock::Mutex::new(Applied::default()),
+            status: Mutex::default(),
+        }
+    }
+
+    /// All routes in list order with their status from the last reconcile,
+    /// plus whether the tools are installed (`GET /routes`).
+    pub async fn list(&self) -> Result<RouteList> {
+        let routes = lock(&self.store).routes();
+        Ok(RouteList {
+            available: self.backend.tools_available(),
+            routes: routes.into_iter().map(|r| self.view(r)).collect(),
+        })
+    }
+
+    /// The route with `id`.
+    ///
+    /// Errors: [`Error::NotFound`].
+    pub async fn get(&self, id: u8) -> Result<Route> {
+        let route = lock(&self.store).get(id)?.clone();
+        Ok(self.view(route))
+    }
+
+    /// Validates and appends a new route (lowest free id), then reconciles.
+    /// A failed reconcile doesn't fail the call: the route is saved and its
+    /// status is `error`.
+    ///
+    /// Errors: [`Error::InvalidInput`] (see [`RouteRequest::validate`]),
+    /// [`Error::Conflict`] (duplicate name, 32 routes), [`Error::Command`]
+    /// (write).
+    pub async fn create(&self, req: RouteRequest) -> Result<Route> {
+        let settings = req.validate()?;
+        let route = lock(&self.store).create(settings)?;
+        self.after_change().await;
+        self.get(route.id).await
+    }
+
+    /// Replaces route `id` (full replace, keeps its position), then
+    /// reconciles (see [`Self::create`]).
+    ///
+    /// Errors: [`Error::NotFound`], [`Error::InvalidInput`],
+    /// [`Error::Conflict`] (duplicate name), [`Error::Command`].
+    pub async fn update(&self, id: u8, req: RouteRequest) -> Result<Route> {
+        lock(&self.store).get(id)?;
+        let settings = req.validate()?;
+        lock(&self.store).replace(id, settings)?;
+        self.after_change().await;
+        self.get(id).await
+    }
+
+    /// Deletes route `id`, then reconciles.
+    ///
+    /// Errors: [`Error::NotFound`], [`Error::Command`].
+    pub async fn delete(&self, id: u8) -> Result<()> {
+        lock(&self.store).remove(id)?;
+        lock(&self.status).remove(&id);
+        self.after_change().await;
+        Ok(())
+    }
+
+    /// Enables or disables route `id`, then reconciles.
+    ///
+    /// Errors: [`Error::NotFound`], [`Error::Command`].
+    pub async fn set_enabled(&self, id: u8, enabled: bool) -> Result<Route> {
+        lock(&self.store).set_enabled(id, enabled)?;
+        self.after_change().await;
+        self.get(id).await
+    }
+
+    /// Reorders the routes (`ids` must be a permutation of all ids), then
+    /// reconciles. Returns all routes in the new order.
+    ///
+    /// Errors: [`Error::InvalidInput`], [`Error::Command`].
+    pub async fn reorder(&self, ids: &[u8]) -> Result<Vec<Route>> {
+        lock(&self.store).reorder(ids)?;
+        self.after_change().await;
+        Ok(self.list().await?.routes)
+    }
+
+    /// Renders the routes against the live state and loads what changed:
+    ///
+    /// 1. Snapshot: interface addresses, default gateways (backend),
+    ///    hotspots, VPN configs.
+    /// 2. Render `routes.nft` and `routes.ip`; write each only if its text
+    ///    changed.
+    /// 3. Load, in order, `sysctl` (only with ≥1 enabled route: once per
+    ///    process, or on `force` when [`RoutingBackend::forwarding_enabled`]
+    ///    says it was changed), `nft` (if its text differs from what is
+    ///    loaded, or `force` with ≥1 enabled route), then `ip` (same rule).
+    ///    The first failure stops the sequence. A failed text (or a failed
+    ///    `sysctl`) is not retried by a non-forced call: it reports the
+    ///    earlier error again until the rendering changes or `force` is set.
+    /// 4. Record the per-route status (a failed load turns every rendered
+    ///    route into `error` with the load error as detail).
+    ///
+    /// Without the tools nothing is loaded; that is an error only while a
+    /// route is enabled. Calls are serialized; no std mutex is held across
+    /// an `.await`. Returns the first error for the caller to log.
+    pub async fn reconcile(&self, force: bool) -> Result<()> {
+        let mut applied = self.applied.lock().await;
+
+        let mut snap = Snapshot {
+            hotspots: self.hotspot.subnets(),
+            vpns: self.vpn.config_names(),
+            ..Snapshot::default()
+        };
+        snap.read_addresses();
+        let gateways = self.backend.default_gateways().await;
+        let gateway_err = gateways.as_ref().err().map(ToString::to_string);
+        snap.gateways = gateways.unwrap_or_default();
+
+        let routes = lock(&self.store).routes();
+        let out = render(&routes, &snap);
+
+        let result = self.load(&mut applied, &out, force).await;
+        drop(applied);
+
+        let mut statuses = out.statuses;
+        if let Err(e) = &result {
+            for s in statuses.iter_mut().filter(|s| s.rendered) {
+                s.status = RouteStatus::Error;
+                s.detail = Some(e.to_string());
+            }
+        }
+        if let Some(e) = gateway_err {
+            // Interface routes without a gateway still work through
+            // `default dev`; just tell the user why.
+            for (s, r) in statuses.iter_mut().zip(&routes) {
+                if s.status == RouteStatus::Active
+                    && matches!(r.settings.via, Via::Interface { .. })
+                    && s.detail.is_none()
+                {
+                    s.detail = Some(format!("could not read the gateways: {e}"));
+                }
+            }
+        }
+        self.record(statuses);
+        result
+    }
+
+    // -- helpers ------------------------------------------------------------
+
+    async fn load(
+        &self,
+        applied: &mut Applied,
+        out: &render::RenderOutput,
+        force: bool,
+    ) -> Result<()> {
+        let not_retried = |e: String| {
+            Err(Error::Command(format!(
+                "{e} (retried when the routes change or on the next full refresh)"
+            )))
+        };
+        let nft_due = match file_due(
+            applied.nft.as_deref(),
+            applied.failed_nft.as_ref(),
+            &out.nft,
+            force,
+            out.any_enabled,
+        ) {
+            Ok(due) => due,
+            Err(e) => return not_retried(e),
+        };
+        let sysctl_due = out.any_enabled
+            && (!applied.forwarding
+                || (force && !self.backend.forwarding_enabled().await.unwrap_or(false)));
+        if sysctl_due
+            && !force
+            && let Some(e) = &applied.failed_forwarding
+        {
+            return not_retried(e.clone());
+        }
+        // ip is checked after nft: a failed nft load stops the sequence
+        // anyway.
+        let ip_due = match file_due(
+            applied.ip.as_deref(),
+            applied.failed_ip.as_ref(),
+            &out.ip,
+            force,
+            out.any_enabled,
+        ) {
+            Ok(due) => due,
+            Err(e) if !nft_due && !sysctl_due => return not_retried(e),
+            Err(_) => false,
+        };
+        if !nft_due && !ip_due && !sysctl_due {
+            return Ok(());
+        }
+        if !self.backend.tools_available() {
+            return if out.any_enabled {
+                Err(Error::Unavailable(format!(
+                    "{IP_PATH}, {NFT_PATH} or {SYSCTL_PATH} is not installed"
+                )))
+            } else {
+                Ok(())
+            };
+        }
+
+        let (nft_path, ip_path) = {
+            let mut store = lock(&self.store);
+            (
+                store.write_rendered(Rendered::Nft, &out.nft)?,
+                store.write_rendered(Rendered::Ip, &out.ip)?,
+            )
+        };
+
+        if sysctl_due {
+            applied.forwarding = false;
+            if let Err(e) = self.backend.enable_forwarding().await {
+                applied.failed_forwarding = Some(e.to_string());
+                return Err(e);
+            }
+            applied.forwarding = true;
+            applied.failed_forwarding = None;
+        }
+        if nft_due {
+            applied.nft = None;
+            if let Err(e) = self.backend.apply_nft(&nft_path).await {
+                applied.failed_nft = Some((out.nft.clone(), e.to_string()));
+                return Err(e);
+            }
+            applied.nft = Some(out.nft.clone());
+            applied.failed_nft = None;
+        }
+        // An ip text whose load failed and that isn't retried now (see
+        // `file_due`) still reports its error after the other loads.
+        match file_due(
+            applied.ip.as_deref(),
+            applied.failed_ip.as_ref(),
+            &out.ip,
+            force,
+            out.any_enabled,
+        ) {
+            Ok(_) if ip_due => {
+                applied.ip = None;
+                if let Err(e) = self.backend.apply_ip(&ip_path).await {
+                    applied.failed_ip = Some((out.ip.clone(), e.to_string()));
+                    return Err(e);
+                }
+                applied.ip = Some(out.ip.clone());
+                applied.failed_ip = None;
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => not_retried(e),
+        }
+    }
+
+    /// Reconcile after an API change; its error is already recorded in the
+    /// statuses.
+    async fn after_change(&self) {
+        let _ = self.reconcile(false).await;
+    }
+
+    fn record(&self, statuses: Vec<PlannedStatus>) {
+        let mut map = lock(&self.status);
+        map.clear();
+        for s in statuses {
+            map.insert(s.id, (s.status, s.detail));
+        }
+    }
+
+    /// The route with its last known status. A route not yet reconciled is
+    /// `waiting` (or `disabled`).
+    fn view(&self, route: RouteConfig) -> Route {
+        let (status, detail) = lock(&self.status).get(&route.id).cloned().unwrap_or((
+            if route.settings.enabled {
+                RouteStatus::Waiting
+            } else {
+                RouteStatus::Disabled
+            },
+            None,
+        ));
+        // A route toggled since the last reconcile.
+        let (status, detail) = match (route.settings.enabled, status) {
+            (false, _) => (RouteStatus::Disabled, None),
+            (true, RouteStatus::Disabled) => (RouteStatus::Waiting, None),
+            _ => (status, detail),
+        };
+        Route::from_config(route, status, detail)
+    }
+}

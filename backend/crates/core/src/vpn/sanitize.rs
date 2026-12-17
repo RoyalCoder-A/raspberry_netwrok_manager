@@ -28,6 +28,12 @@ use crate::{Error, Result};
 /// Max size of an uploaded config in bytes.
 pub const CONFIG_MAX_BYTES: usize = 256 * 1024;
 
+/// Socket mark (`SO_MARK`) of OpenVPN's own tunnel packets, set by the
+/// server-owned `mark` directive. Policy routes ([`crate::routing`]) never
+/// match packets with this mark, so the tunnel itself is never routed into
+/// a tunnel or blocked by a kill switch.
+pub const VPN_SOCKET_MARK: u32 = 0x5300;
+
 /// How the arguments of an allowed directive are checked. Arguments never
 /// contain control characters (checked for every line) and are re-quoted on
 /// output, so they can't inject further directives.
@@ -174,7 +180,7 @@ const ALLOWED: &[(&str, Args)] = &[
 /// - default-gateway changes (a tunnel is never the default route),
 ///   including `allow-pull-fqdn` (pushed routes must stay dotted quads);
 /// - directives the server owns (`dev`, `dev-type`, `auth-user-pass <file>`,
-///   `http-proxy*`, `auth-retry`, `pull-filter`);
+///   `http-proxy*`, `auth-retry`, `pull-filter`, `mark`);
 /// - Windows-only options that are meaningless on the Pi.
 ///
 /// `dev`/`dev-type` with a `tap` value and `auth-user-pass` are special-cased
@@ -207,6 +213,7 @@ const DROPPED: &[&str] = &[
     "http-proxy-timeout",
     "auth-retry",
     "pull-filter",
+    "mark",
     "ip-win32",
     "route-method",
     "windows-driver",
@@ -333,6 +340,8 @@ impl Sanitized {
         out.push_str("# --- managed by rpi-netmgr ---\n");
         push_line(&mut out, &["dev", tail.device]);
         out.push_str("dev-type tun\nscript-security 1\nauth-retry none\n");
+        // OpenVPN parses the value with `atoi`, so it must be decimal.
+        push_line(&mut out, &["mark", &VPN_SOCKET_MARK.to_string()]);
         for (action, text) in PULL_FILTERS {
             out.push_str("pull-filter ");
             out.push_str(action);

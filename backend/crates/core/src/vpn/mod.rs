@@ -4,7 +4,10 @@
 //! - [`sanitize`](self::sanitize) checks an uploaded `.ovpn` against an
 //!   allow-list and generates the `openvpn.conf` that actually runs, with a
 //!   server-owned tail (device `rvpn<id>`, no scripts, no default route, no
-//!   DNS changes, optional credentials and HTTP proxy).
+//!   DNS changes, socket mark [`VPN_SOCKET_MARK`], optional credentials and
+//!   HTTP proxy). [`VpnStore::load`] regenerates every stored config's
+//!   `openvpn.conf`, so existing configs get the current tail (running
+//!   tunnels pick it up at their next restart).
 //! - [`VpnStore`] keeps the configs on disk (see [`store`](self::store)).
 //! - [`VpnBackend`] is the port to the process manager (systemd over D-Bus on
 //!   the Pi); [`VpnService`] combines both.
@@ -17,7 +20,7 @@
 mod sanitize;
 mod store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -25,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-pub use self::sanitize::CONFIG_MAX_BYTES;
+pub use self::sanitize::{CONFIG_MAX_BYTES, VPN_SOCKET_MARK};
 pub use self::store::VpnStore;
 pub use crate::fsutil::LoadWarning;
 pub use crate::wifi::BoxFuture;
@@ -480,6 +483,16 @@ impl VpnService {
             openvpn_installed: self.backend.openvpn_installed(),
             configs,
         })
+    }
+
+    /// Id → name of every stored config (a read-only snapshot for
+    /// [`crate::routing`]).
+    pub fn config_names(&self) -> BTreeMap<u8, String> {
+        lock(&self.store)
+            .entries()
+            .into_iter()
+            .map(|e| (e.id, e.name))
+            .collect()
     }
 
     /// Sanitizes and stores a new config (disconnected, `autoconnect` off)

@@ -11,7 +11,8 @@
 //!
 //! Isolation: hotspot clients get their own subnet `10.42.k.0/24` and may
 //! reach only the Pi. The nftables ruleset drops all forwarding from and to
-//! hotspot interfaces and all traffic from blocked MACs. The firewall is
+//! hotspot interfaces (except flows a policy route allowed, see
+//! [`crate::routing`]) and all traffic from blocked MACs. The firewall is
 //! applied before a hotspot is activated and removed only after it is
 //! deactivated.
 //!
@@ -26,7 +27,7 @@ mod firewall;
 mod leases;
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -539,6 +540,24 @@ impl HotspotService {
             firewall_available: self.backend.firewall_available(),
             hotspots,
         })
+    }
+
+    /// Subnet index and `enabled` of every configured hotspot, by interface
+    /// (a read-only snapshot for [`crate::routing`]).
+    pub fn subnets(&self) -> BTreeMap<String, crate::routing::HotspotSubnet> {
+        lock(&self.store)
+            .configs()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.iface,
+                    crate::routing::HotspotSubnet {
+                        subnet: c.subnet,
+                        enabled: c.enabled,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// The hotspot of `iface`.

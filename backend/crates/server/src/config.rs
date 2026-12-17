@@ -1,7 +1,7 @@
 use std::{env, fmt, fs, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, anyhow, bail};
-use rpi_netmgr_core::{device_name::advertised_name, pin::PinGuard};
+use rpi_netmgr_core::{device_name::advertised_name, pin::PinGuard, routing};
 
 /// Fallback BLE local name, used when `BLE_DEVICE_NAME` is unset and the
 /// hostname can't be read or has no usable characters.
@@ -22,6 +22,9 @@ pub const DEFAULT_VPN_DIR: &str = "/var/lib/rpi-netmgr/vpn";
 
 /// Default for `HOTSPOT_DIR` (inside the same `StateDirectory`).
 pub const DEFAULT_HOTSPOT_DIR: &str = "/var/lib/rpi-netmgr/hotspot";
+
+/// Default for `ROUTES_DIR` (inside the same `StateDirectory`).
+pub const DEFAULT_ROUTES_DIR: &str = routing::ROUTES_DIR;
 
 /// Whether BLE support is compiled into this binary.
 pub const BLE_SUPPORTED: bool = cfg!(target_os = "linux");
@@ -46,6 +49,10 @@ pub struct Config {
     /// (`/var/lib/rpi-netmgr/hotspot`). Hotspot configs (`config.json`) and
     /// the rendered firewall (`firewall.nft`), created with mode 0700.
     pub hotspot_dir: PathBuf,
+    /// `ROUTES_DIR`, default [`DEFAULT_ROUTES_DIR`]
+    /// (`/var/lib/rpi-netmgr/routes`). Policy routes (`routes.json`) and the
+    /// rendered `routes.ip` / `routes.nft`, created with mode 0700.
+    pub routes_dir: PathBuf,
     /// BLE IP discovery settings. `None` when BLE is disabled or unsupported.
     pub ble: Option<BleConfig>,
     /// `BLE_ENABLED=true` was requested on a platform without BLE support.
@@ -134,6 +141,12 @@ impl Config {
             None => PathBuf::from(DEFAULT_HOTSPOT_DIR),
         };
 
+        let routes_dir = match lookup("ROUTES_DIR") {
+            Some(path) if path.trim().is_empty() => bail!("ROUTES_DIR must not be empty"),
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(DEFAULT_ROUTES_DIR),
+        };
+
         let ble_enabled = match lookup("BLE_ENABLED") {
             Some(v) => parse_bool(&v).context("BLE_ENABLED must be true/false/1/0")?,
             None => ble_supported,
@@ -151,6 +164,7 @@ impl Config {
             free_ifaces_file,
             vpn_dir,
             hotspot_dir,
+            routes_dir,
             ble,
             ble_unsupported,
         })
