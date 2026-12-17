@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'api/pi_api_client.dart';
@@ -12,6 +14,7 @@ import 'features/pi_list/pi_list_page.dart';
 import 'net/phone_wifi.dart';
 
 void main() {
+  _registerFontLicenses();
   final repository = SharedPrefsPiRepository();
   runApp(
     App(
@@ -26,6 +29,29 @@ void main() {
     ),
   );
 }
+
+/// Adds the SIL OFL 1.1 texts of the bundled fonts to Flutter's license data
+/// (OFL condition 2). The collectors are lazy: the assets are only read when
+/// the licenses are requested.
+void _registerFontLicenses() {
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(
+      const ['Chakra Petch'],
+      await _loadLicenseText('assets/fonts/OFL-ChakraPetch.txt'),
+    );
+  });
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(
+      const ['IBM Plex Sans', 'IBM Plex Mono'],
+      await _loadLicenseText('assets/fonts/OFL-IBMPlex.txt'),
+    );
+  });
+}
+
+/// The upstream IBM Plex file uses CRLF; normalize so paragraphs split on
+/// blank lines.
+Future<String> _loadLicenseText(String asset) async =>
+    (await rootBundle.loadString(asset)).replaceAll('\r\n', '\n');
 
 class App extends StatelessWidget {
   const App({

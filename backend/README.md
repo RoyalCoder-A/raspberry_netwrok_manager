@@ -1,5 +1,7 @@
 # rpi-netmgr backend
 
+> **Just want to install it on a Pi?** Use the one-line installer from the [root README](../README.md#install). This file is for development: building, deploying a dev build and the backend's internals.
+
 Rust backend for the Raspberry Pi Network Manager. A single binary, `rpi-netmgr-server`, runs:
 
 - **HTTP API** (axum) under `/api/v1`, listening on `BIND_ADDR`. Every route except `/health` needs a Bearer token (see [HTTP API](#http-api)).

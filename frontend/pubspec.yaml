@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+1
+version: 1.0.0+10000
 
 environment:
   sdk: ^3.14.3
@@ -52,6 +52,11 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 flutter:
   uses-material-design: true
+
+  # SIL OFL 1.1 texts of the bundled fonts, registered in main.dart.
+  assets:
+    - assets/fonts/OFL-ChakraPetch.txt
+    - assets/fonts/OFL-IBMPlex.txt
 
   # Keel design system fonts (converted from design/fonts, all OFL).
   fonts:

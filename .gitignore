@@ -1,1 +1,9 @@
 .DS_Store
+
+# Release outputs (scripts/release.sh)
+/dist/
+
+# Signing secrets: never commit
+**/key.properties
+*.jks
+*.keystore
