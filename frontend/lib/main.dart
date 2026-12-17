@@ -5,10 +5,8 @@ import 'data/pi_repository.dart';
 import 'design_system/design_system.dart';
 import 'features/pi_list/pi_list_page.dart';
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+void main() {
   final repository = SharedPrefsPiRepository();
-  await repository.seedIfEmptyForDebug();
   runApp(
     App(repository: repository, scanner: FlutterBluePlusPresenceScanner()),
   );
@@ -24,6 +22,7 @@ class App extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Pi Network Manager',
+      debugShowCheckedModeBanner: false,
       theme: KeelTheme.light,
       darkTheme: KeelTheme.dark,
       themeMode: ThemeMode.system,

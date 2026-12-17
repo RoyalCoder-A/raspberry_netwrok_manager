@@ -11,6 +11,7 @@ Workspace layout:
 - `crates/core` (`rpi-netmgr-core`): domain logic (IP selection, PIN guard). No HTTP or BlueZ dependencies.
 - `crates/server` (`rpi-netmgr-server`): HTTP server, config and the Linux-only `ble` module.
 - `deploy/rpi-netmgr.service`: systemd unit.
+- `deploy/build-arm64.sh`, `deploy/deploy.sh`, `deploy/pi-install.sh`, `deploy/pi-bootstrap.sh`: build on the dev machine and deploy to a Pi (see [Deploy to a Pi](#deploy-to-a-pi)).
 
 ## Prerequisites (Raspberry Pi)
 
@@ -21,7 +22,7 @@ Workspace layout:
   systemctl status bluetooth      # must be active (running)
   sudo rfkill unblock bluetooth   # if the adapter is soft-blocked
   ```
-- Build dependencies (only on the machine that builds the binary):
+- Build dependencies (only for a native Linux build; `deploy/build-arm64.sh` brings its own in Docker):
   ```sh
   sudo apt install build-essential pkg-config libdbus-1-dev
   ```
@@ -151,11 +152,92 @@ Requires a Pi with the server running and the nRF Connect app (Android or iOS).
 - [ ] **No network**: disconnect all private networks. Info returns `"ip":null`.
 - [ ] **Resilience**: `sudo systemctl restart bluetooth`. The HTTP API (`curl http://<pi-ip>:8080/api/v1/health`) keeps responding, and BLE comes back within about 30 s.
 
-## Install as a systemd service
+## Deploy to a Pi
+
+The binary is built on the dev machine (the "source") and copied to the Pi over SSH. The Pi never compiles anything. Agents can do the whole flow with the `deploy-pi` skill (`.opencode/skills/deploy-pi/SKILL.md`).
+
+Requirements:
+- **Dev machine:** Docker Desktop running (the build runs in a `linux/arm64` `rust:1.100.1-trixie` container, which is native on Apple Silicon), `ssh`, `scp`, `curl`.
+- **Pi:** 64-bit OS (`uname -m` = `aarch64`) with systemd, reachable over SSH with **key login** (`ssh-copy-id <user>@<host>` once).
 
 ```sh
-# 1. Binary
-sudo install -m 0755 target/release/rpi-netmgr-server /usr/local/bin/rpi-netmgr-server
+backend/deploy/deploy.sh <user>@<host>              # build, upload, install, health check
+backend/deploy/deploy.sh <user>@<host> --rollback   # switch to the previous release
+backend/deploy/build-arm64.sh                       # build only
+```
+
+`build-arm64.sh` writes `backend/target/linux-arm64/release/rpi-netmgr-server` (aarch64 ELF). It never touches `target/release`. Cargo caches live in the Docker volumes `rpi-netmgr-cargo-registry` and `rpi-netmgr-cargo-git`.
+
+**One-time bootstrap.** `sudo` on the Pi needs a password, so the first deploy stops with exit code 3 and prints a command. Run it in your own terminal:
+```sh
+ssh -t <user>@<host> 'sudo bash ~/rpi-netmgr-staging/pi-bootstrap.sh'
+```
+It installs a root-owned install helper and a sudoers rule that allows the user to run **only** that helper without a password, with exactly the arguments `""` (none), `--rollback` and `--version`. Then it performs the first install. After that, `deploy.sh` runs unattended. If `pi-install.sh` changes (version or content), `deploy.sh` asks for the bootstrap again. Trade-off: the SSH user can then replace the root-run backend without a password.
+
+**First install only:** the helper creates `/etc/rpi-netmgr.env` with a random 8-digit `BLE_PIN` and prints `BLE_PIN (shown once): ########`. Write it down. Later deploys never touch the env file. To see it again: `sudo grep BLE_PIN /etc/rpi-netmgr.env`.
+
+### Destination layout (on the Pi)
+
+| Path | Owner / mode | Content |
+|---|---|---|
+| `~<user>/rpi-netmgr-staging/` | user, 0700 | Upload area: binary, unit, `pi-install.sh`, `pi-bootstrap.sh`, `SHA256SUMS` |
+| `/opt/rpi-netmgr/releases/<UTC-timestamp>/` | root 0755 | One dir per deployed build: `rpi-netmgr-server` (0755) + its `rpi-netmgr.service`. The last 3 are kept. |
+| `/opt/rpi-netmgr/current` | root symlink | → the active release dir, swapped atomically |
+| `/etc/systemd/system/rpi-netmgr.service` | root 0644 | Unit with `ExecStart=/opt/rpi-netmgr/current/rpi-netmgr-server` |
+| `/etc/rpi-netmgr.env` | root 0600 | `BLE_PIN=…` and other settings. Created once, never overwritten. |
+| `/usr/local/sbin/rpi-netmgr-install` | root 0755 | Install helper (`deploy/pi-install.sh`), the only thing sudoers allows |
+| `/etc/rpi-netmgr-deploy.conf` | root 0644 | `STAGING_DIR=…`, set by the bootstrap from `SUDO_USER` |
+| `/etc/sudoers.d/rpi-netmgr` | root 0440 | `<user> ALL=(root) NOPASSWD: /usr/local/sbin/rpi-netmgr-install "", … --rollback, … --version` |
+
+### What the helper does
+
+Install (no arguments):
+1. Reads the staging dir from `/etc/rpi-netmgr-deploy.conf` only. It takes no paths from arguments or the environment.
+2. Copies the staged files to a root-only temp dir, checks them against `SHA256SUMS`, and checks that the binary is an ELF aarch64 executable.
+3. Creates a new release dir, swaps `current` and installs the unit.
+4. Runs `daemon-reload`, `enable` and `restart`.
+5. Waits until the unit stays `active` for 5 s. If that fails, or any earlier step from the `current` swap on fails (unit install, env file, `daemon-reload`, `enable`), it does the following and exits non-zero:
+   - prints the journal tail
+   - switches back to the previous release, including that release's unit
+   - deletes the failed release
+6. Prunes old releases. It keeps the newest 3, and always keeps `current` and the release before it.
+
+`--rollback` points `current` at the release before it and restarts the service.
+
+### `deploy.sh` exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Deployed (or rolled back) and `GET /api/v1/health` returned `"name":"rpi-netmgr"` |
+| 2 | Usage error or invalid user/host |
+| 3 | One-time bootstrap needed: run the printed command |
+| 4 | Preflight failed: Docker not running, SSH key login failed, not aarch64 or not systemd |
+| 5 | Build failed |
+| 6 | Upload failed |
+| 7 | Install or rollback failed on the Pi (the helper printed the journal and restored the previous release) |
+| 8 | Health check failed after about 20 s (journal tail printed) |
+
+The health check uses port 8080; set `RPI_NETMGR_PORT` if you changed `BIND_ADDR`.
+
+### Operating it
+
+```sh
+ssh <user>@<host> systemctl status rpi-netmgr
+ssh <user>@<host> journalctl -u rpi-netmgr -n 100 --no-pager   # use sudo if the user isn't in adm/systemd-journal
+ssh <user>@<host> ls -l /opt/rpi-netmgr/current /opt/rpi-netmgr/releases
+```
+
+## Manual install (without `deploy.sh`)
+
+Same layout as above, done by hand on the Pi:
+
+```sh
+# 1. Binary, as a release
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+sudo install -d -m 0755 /opt/rpi-netmgr/releases/$ts
+sudo install -m 0755 rpi-netmgr-server /opt/rpi-netmgr/releases/$ts/rpi-netmgr-server
+sudo install -m 0644 rpi-netmgr.service /opt/rpi-netmgr/releases/$ts/rpi-netmgr.service
+sudo ln -sfn /opt/rpi-netmgr/releases/$ts /opt/rpi-netmgr/current
 
 # 2. Environment file: root-owned, mode 0600 (it contains the PIN)
 sudo install -m 0600 -o root -g root /dev/null /etc/rpi-netmgr.env
@@ -174,7 +256,7 @@ BLE_DEVICE_NAME=rpi-netmgr
 
 ```sh
 # 3. Unit
-sudo install -m 0644 deploy/rpi-netmgr.service /etc/systemd/system/rpi-netmgr.service
+sudo install -m 0644 rpi-netmgr.service /etc/systemd/system/rpi-netmgr.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now rpi-netmgr
 

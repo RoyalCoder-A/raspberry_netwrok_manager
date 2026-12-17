@@ -61,25 +61,6 @@ class SharedPrefsPiRepository implements PiRepository {
     if (pis.length != before) await _write(pis);
   });
 
-  /// Seeds a few sample Pis so the start screen can be tried before Add Pi
-  /// exists. Does nothing in release/profile builds or when any Pi is saved.
-  Future<void> seedIfEmptyForDebug({
-    @visibleForTesting bool isDebug = kDebugMode,
-  }) async {
-    if (!isDebug) return;
-    await _locked(() async {
-      if ((await _read()).isNotEmpty) return;
-      await _write(debugSeedPis);
-    });
-  }
-
-  @visibleForTesting
-  static const debugSeedPis = [
-    Pi(id: 'seed-pi-gateway', name: 'pi-gateway', bleId: 'DC:A6:32:00:00:01'),
-    Pi(id: 'seed-pi-garage', name: 'pi-garage', bleId: 'DC:A6:32:00:00:02'),
-    Pi(id: 'seed-pi-lab', name: 'pi-lab', bleId: 'DC:A6:32:00:00:03'),
-  ];
-
   Future<List<Pi>> _read() async {
     final String? raw;
     try {

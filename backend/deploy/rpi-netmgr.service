@@ -1,10 +1,12 @@
 # systemd unit for the Raspberry Pi Network Manager backend.
 #
-# Install:
-#   sudo install -m 0755 target/release/rpi-netmgr-server /usr/local/bin/
-#   sudo install -m 0644 deploy/rpi-netmgr.service /etc/systemd/system/
-#   sudo install -m 0600 -o root -g root /dev/null /etc/rpi-netmgr.env   # then edit it
-#   sudo systemctl daemon-reload && sudo systemctl enable --now rpi-netmgr
+# Installed by the deploy flow (see backend/README.md, "Deploy to a Pi"):
+#   backend/deploy/deploy.sh <user>@<host>
+# The Pi-side helper (/usr/local/sbin/rpi-netmgr-install) puts each build in
+# /opt/rpi-netmgr/releases/<UTC timestamp>/, points the /opt/rpi-netmgr/current
+# symlink at it, installs this file as /etc/systemd/system/rpi-netmgr.service
+# (0644), creates /etc/rpi-netmgr.env (0600, random BLE_PIN) only if missing,
+# then runs daemon-reload, enable and restart.
 #
 # Secrets (BLE_PIN) live only in /etc/rpi-netmgr.env. Never put them in this file.
 
@@ -23,7 +25,7 @@ Type=simple
 # applications, advertisements and pairing agents. See README for a
 # non-root alternative.
 EnvironmentFile=/etc/rpi-netmgr.env
-ExecStart=/usr/local/bin/rpi-netmgr-server
+ExecStart=/opt/rpi-netmgr/current/rpi-netmgr-server
 Restart=on-failure
 RestartSec=5
 

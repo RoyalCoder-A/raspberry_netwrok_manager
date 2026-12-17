@@ -102,30 +102,4 @@ void main() {
       expect(await repo.loadAll(), [a]);
     });
   });
-
-  group('seedIfEmptyForDebug', () {
-    test('seeds sample Pis when storage is empty', () async {
-      await repo.seedIfEmptyForDebug(isDebug: true);
-      final pis = await repo.loadAll();
-      expect(pis, SharedPrefsPiRepository.debugSeedPis);
-      expect(pis.length, inInclusiveRange(2, 3));
-    });
-
-    test('does nothing when a Pi is already saved', () async {
-      await repo.save(a);
-      await repo.seedIfEmptyForDebug(isDebug: true);
-      expect(await repo.loadAll(), [a]);
-    });
-
-    test('does nothing outside debug builds', () async {
-      await repo.seedIfEmptyForDebug(isDebug: false);
-      expect(await repo.loadAll(), isEmpty);
-    });
-
-    test('is idempotent', () async {
-      await repo.seedIfEmptyForDebug(isDebug: true);
-      await repo.seedIfEmptyForDebug(isDebug: true);
-      expect(await repo.loadAll(), SharedPrefsPiRepository.debugSeedPis);
-    });
-  });
 }
