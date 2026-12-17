@@ -1,12 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../ble/pi_discovery.dart';
+import '../../ble/pi_link.dart';
 import '../../ble/presence_scanner.dart';
 import '../../data/pi_repository.dart';
+import '../../data/pi_secrets.dart';
 import '../../design_system/design_system.dart';
 import '../../models/pi.dart';
+import '../../net/phone_wifi.dart';
 import '../add_pi/add_pi_page.dart';
-import '../manage_pi/manage_pi_page.dart';
+import '../dashboard/dashboard_controller.dart';
+import '../dashboard/dashboard_page.dart';
 import 'large_app_bar.dart';
 import 'pi_list_controller.dart';
 import 'pi_row.dart';
@@ -18,11 +22,21 @@ class PiListPage extends StatefulWidget {
     required this.repository,
     required this.scanner,
     required this.discovery,
+    required this.secrets,
+    required this.phoneWifi,
+    required this.linkFactory,
+    required this.apiClientFactory,
   });
 
   final PiRepository repository;
   final PresenceScanner scanner;
   final PiDiscovery discovery;
+  final PiSecrets secrets;
+  final PhoneWifi phoneWifi;
+
+  /// Creates the BLE link the dashboard uses (one per visit).
+  final PiLink Function() linkFactory;
+  final PiApiClientFactory apiClientFactory;
 
   @override
   State<PiListPage> createState() => _PiListPageState();
@@ -46,12 +60,54 @@ class _PiListPageState extends State<PiListPage> {
     super.dispose();
   }
 
-  void _openManage(Pi pi) {
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(builder: (_) => ManagePiPage(pi: pi)));
+  /// True from tapping Add Pi or Manage until the start screen has reloaded
+  /// after that page closed. Blocks a second route and presence rescans,
+  /// whose late stopScan would race Add Pi's scan or the dashboard connect.
+  bool _navigating = false;
+
+  Future<void> _rescan() =>
+      _navigating ? Future<void>.value() : _controller.rescan();
+
+  /// Runs [visit] with presence scanning stopped, then reloads. Ignored while
+  /// another visit is in progress.
+  Future<void> _visit(Future<void> Function() visit) async {
+    if (_navigating) return;
+    _navigating = true;
+    try {
+      // Let the presence scan fully stop first: a late stopScan would end
+      // the next BLE scan, and scanning slows down connecting.
+      await _controller.stop();
+      if (!mounted) return;
+      await visit();
+      // Let any BLE scan fully stop before the presence scan starts again
+      // (a late stopScan would kill it), then reload and rescan.
+      await widget.discovery.idle();
+      if (!mounted) return;
+      await _controller.load();
+    } finally {
+      _navigating = false;
+    }
   }
 
-  Future<void> _openAddPi() async {
+  Future<void> _openManage(Pi pi) => _visit(() async {
+    final link = widget.linkFactory();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DashboardPage(
+          pi: pi,
+          link: link,
+          secrets: widget.secrets,
+          apiClientFactory: widget.apiClientFactory,
+          phoneWifi: widget.phoneWifi,
+        ),
+      ),
+    );
+    await link.disconnect();
+  });
+
+  // Always reload afterwards: a Pi may have been saved even if the page
+  // didn't return it.
+  Future<void> _openAddPi() => _visit(() async {
     await Navigator.of(context).push(
       MaterialPageRoute<Pi>(
         builder: (_) => AddPiPage(
@@ -60,14 +116,7 @@ class _PiListPageState extends State<PiListPage> {
         ),
       ),
     );
-    // Add Pi's discovery scan replaced any running presence scan. Wait until
-    // it has fully stopped (a late stopScan would kill a new scan), then
-    // reload and rescan. Always reload: a Pi may have been saved even if the
-    // page didn't return it.
-    await widget.discovery.idle();
-    if (!mounted) return;
-    await _controller.load();
-  }
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -86,7 +135,7 @@ class _PiListPageState extends State<PiListPage> {
                 )
               : null,
           body: RefreshIndicator(
-            onRefresh: c.rescan,
+            onRefresh: _rescan,
             child: CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
@@ -95,7 +144,7 @@ class _PiListPageState extends State<PiListPage> {
                   actions: [
                     IconButton(
                       tooltip: 'Rescan',
-                      onPressed: c.rescan,
+                      onPressed: _rescan,
                       icon: const Icon(Icons.refresh_sharp),
                     ),
                   ],

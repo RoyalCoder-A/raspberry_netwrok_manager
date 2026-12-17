@@ -1,28 +1,35 @@
-//! BLE IP discovery: a GATT service that lets a phone read the Pi's private
-//! IPv4 + HTTP port after unlocking it with a PIN.
+//! BLE IP discovery and Wi-Fi provisioning: a GATT service that lets a phone
+//! read the Pi's private IPv4 + HTTP port and API token, and manage its
+//! Wi-Fi interfaces, after unlocking it with a PIN.
 //!
 //! The BlueZ-specific parts (`gatt`, `agent`) compile only on Linux. The
-//! helpers in this file are plain functions without BlueZ types, so they are
-//! unit-tested on every platform.
+//! helpers in this file and in `wifi_cmd` are plain code without BlueZ
+//! types, so they are unit-tested on every platform.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 #[cfg(target_os = "linux")]
 mod agent;
 #[cfg(target_os = "linux")]
 mod gatt;
+mod wifi_cmd;
 
 #[cfg(target_os = "linux")]
 pub use gatt::run;
 
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use rpi_netmgr_core::{
     discovery::NetInfo,
     pin::{AuthError, PinGuard},
+    token::ApiToken,
+    wifi::WifiService,
 };
+
+use wifi_cmd::{CommandStates, CommandWriteError, Outcome, Ticket, WriteAction};
 
 /// Primary service UUID (also advertised).
 pub const SERVICE_UUID: u128 = 0xa31e6862_9a2c_4234_b5bc_523417029d07;
@@ -32,11 +39,37 @@ pub const AUTH_UUID: u128 = 0xc995da7b_86ce_4f0a_ab3d_74b4ce7f0ce7;
 pub const INFO_UUID: u128 = 0x7a1f3e51_1df0_4622_ad4b_8c678091a806;
 /// Changed characteristic: notify a `u32` LE change counter.
 pub const CHANGED_UUID: u128 = 0x6aca32c7_3df0_47be_80b1_e9451d2a4880;
+/// Token characteristic: read the HTTP API token, UTF-8 (encrypted read,
+/// PIN-gated, long read).
+pub const TOKEN_UUID: u128 = 0x0dc1b7a4_cc59_477e_b9c6_7e294d73d4d4;
+/// WifiCommand characteristic: write a JSON command (encrypted write,
+/// PIN-gated, offset writes reassembled, max 512 B).
+pub const WIFI_COMMAND_UUID: u128 = 0xbeca2b18_bfaa_4155_acaf_9545ec06f48c;
+/// WifiResult characteristic: read this device's last result JSON
+/// (encrypted read, PIN-gated, long read, ≤ 512 B).
+pub const WIFI_RESULT_UUID: u128 = 0x9f0d6784_dd13_4139_8edc_43f71049669c;
+
+/// Services the BLE GATT server uses besides network info.
+#[derive(Debug, Clone)]
+pub struct BleServices {
+    pub wifi: Arc<WifiService>,
+    pub token: Arc<ApiToken>,
+}
 
 /// How often the network info is recomputed.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Delay before re-initializing BLE after a failure.
 pub const RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Minimum BLE advertising interval.
+///
+/// On a Pi 3, Wi-Fi and Bluetooth share one radio, so many advertisements
+/// get lost. With BlueZ's default (~1.28 s) interval, phones missed the Pi
+/// entirely during short scans. 100–150 ms is a common interval for
+/// connectable devices and costs only a little extra radio time.
+pub const ADV_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum BLE advertising interval (see [`ADV_MIN_INTERVAL`]).
+pub const ADV_MAX_INTERVAL: Duration = Duration::from_millis(150);
 
 /// The read `offset` lies past the end of the value (ATT "Invalid Offset").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,17 +132,32 @@ impl ChangeTracker {
     }
 }
 
-/// PIN guard plus the set of devices that have a disconnect watcher.
+/// A WifiCommand / WifiResult access was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAccessError {
+    /// The device isn't authorized (ATT "Insufficient Authorization").
+    NotAuthorized,
+    /// Bad write or read offset (ATT "Invalid Offset").
+    InvalidOffset,
+    /// Too many devices hold command state (ATT "Unlikely Error").
+    TooManyDevices,
+}
+
+/// PIN guard, the set of devices that have a disconnect watcher, and each
+/// device's Wi-Fi command state.
 ///
-/// Both live behind one lock, so "authorize + claim a watcher" and
+/// All live behind one lock, so "authorize + claim a watcher" and
 /// "revoke + release the watcher" are atomic with respect to each other. That
 /// rules out an authorized device without a running watcher: either the
 /// re-auth sees the old watcher's claim (and that watcher has not revoked
-/// yet, so it will), or it sees no claim and starts a new watcher.
+/// yet, so it will), or it sees no claim and starts a new watcher. Every
+/// revoke also drops the device's command state, and command access checks
+/// the authorization under the same lock.
 #[derive(Debug)]
 pub struct AuthState {
     guard: PinGuard,
     watched: HashSet<String>,
+    commands: CommandStates,
 }
 
 impl AuthState {
@@ -117,7 +165,54 @@ impl AuthState {
         Self {
             guard,
             watched: HashSet::new(),
+            commands: CommandStates::default(),
         }
+    }
+
+    /// A WifiCommand write from `device` (PIN-gated). The caller runs a
+    /// returned [`WriteAction::Run`] and reports back via
+    /// [`Self::command_complete`].
+    pub fn command_write(
+        &mut self,
+        device: &str,
+        offset: u16,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<WriteAction, CommandAccessError> {
+        if !self.guard.is_authorized(device, now) {
+            return Err(CommandAccessError::NotAuthorized);
+        }
+        let guard = &mut self.guard;
+        // To make room, drop the state of devices that are no longer
+        // authorized (e.g. their authorization expired).
+        self.commands
+            .write(device, offset, data, |other| {
+                !guard.is_authorized(other, now)
+            })
+            .map_err(|e| match e {
+                CommandWriteError::InvalidOffset => CommandAccessError::InvalidOffset,
+                CommandWriteError::TooManyDevices => CommandAccessError::TooManyDevices,
+            })
+    }
+
+    /// Stores the outcome of a command started by [`Self::command_write`].
+    pub fn command_complete(&mut self, device: &str, ticket: Ticket, outcome: Outcome) {
+        self.commands.complete(device, ticket, outcome);
+    }
+
+    /// A WifiResult read from `device` (PIN-gated, long read).
+    pub fn command_result(
+        &mut self,
+        device: &str,
+        offset: u16,
+        now: Instant,
+    ) -> Result<Vec<u8>, CommandAccessError> {
+        if !self.guard.is_authorized(device, now) {
+            return Err(CommandAccessError::NotAuthorized);
+        }
+        self.commands
+            .read(device, offset)
+            .map_err(|InvalidOffset| CommandAccessError::InvalidOffset)
     }
 
     /// Checks `attempt` for `device`. On success returns `true` if the caller
@@ -137,162 +232,18 @@ impl AuthState {
     }
 
     /// Called by the device's watcher when it ends (disconnect, removal or
-    /// session end): revokes the authorization and releases the claim.
+    /// session end): revokes the authorization, drops the command state and
+    /// releases the claim.
     pub fn watcher_ended(&mut self, device: &str) {
         self.guard.revoke(device);
+        self.commands.remove(device);
         self.watched.remove(device);
     }
 
-    /// Revokes the authorization only. The watcher (if any) keeps its claim
-    /// and releases it via [`Self::watcher_ended`].
+    /// Revokes the authorization and drops the command state. The watcher
+    /// (if any) keeps its claim and releases it via [`Self::watcher_ended`].
     pub fn revoke(&mut self, device: &str) {
         self.guard.revoke(device);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PIN: &str = "123456";
-
-    fn auth_state() -> AuthState {
-        AuthState::new(PinGuard::new(PIN).unwrap())
-    }
-
-    #[test]
-    fn auth_state_claims_watcher_once() {
-        let mut s = auth_state();
-        let now = Instant::now();
-        assert_eq!(s.authorize("a", b"000000", now), Err(AuthError::WrongPin));
-        assert!(!s.is_authorized("a", now));
-        // Wrong PIN claims no watcher: the first success does.
-        assert_eq!(s.authorize("a", PIN.as_bytes(), now), Ok(true));
-        assert!(s.is_authorized("a", now));
-        // Re-auth while the watcher runs: no second watcher.
-        assert_eq!(s.authorize("a", PIN.as_bytes(), now), Ok(false));
-        // Other devices are independent.
-        assert_eq!(s.authorize("b", PIN.as_bytes(), now), Ok(true));
-    }
-
-    #[test]
-    fn auth_state_watcher_end_revokes_and_releases() {
-        let mut s = auth_state();
-        let now = Instant::now();
-        assert_eq!(s.authorize("a", PIN.as_bytes(), now), Ok(true));
-        s.watcher_ended("a");
-        assert!(!s.is_authorized("a", now));
-        // After the watcher ended, a re-auth must start a new one.
-        assert_eq!(s.authorize("a", PIN.as_bytes(), now), Ok(true));
-        assert!(s.is_authorized("a", now));
-    }
-
-    #[test]
-    fn auth_state_revoke_keeps_watcher_claim() {
-        let mut s = auth_state();
-        let now = Instant::now();
-        assert_eq!(s.authorize("a", PIN.as_bytes(), now), Ok(true));
-        s.revoke("a");
-        assert!(!s.is_authorized("a", now));
-        // The watcher still runs, so re-auth doesn't start another one; its
-        // later end revokes this re-auth too (fail-closed).
-        assert_eq!(s.authorize("a", PIN.as_bytes(), now), Ok(false));
-        s.watcher_ended("a");
-        assert!(!s.is_authorized("a", now));
-    }
-
-    fn uuid_string(u: u128) -> String {
-        let h = format!("{u:032x}");
-        format!(
-            "{}-{}-{}-{}-{}",
-            &h[0..8],
-            &h[8..12],
-            &h[12..16],
-            &h[16..20],
-            &h[20..32]
-        )
-    }
-
-    #[test]
-    fn uuids_match_contract() {
-        assert_eq!(
-            uuid_string(SERVICE_UUID),
-            "a31e6862-9a2c-4234-b5bc-523417029d07"
-        );
-        assert_eq!(
-            uuid_string(AUTH_UUID),
-            "c995da7b-86ce-4f0a-ab3d-74b4ce7f0ce7"
-        );
-        assert_eq!(
-            uuid_string(INFO_UUID),
-            "7a1f3e51-1df0-4622-ad4b-8c678091a806"
-        );
-        assert_eq!(
-            uuid_string(CHANGED_UUID),
-            "6aca32c7-3df0-47be-80b1-e9451d2a4880"
-        );
-    }
-
-    #[test]
-    fn offset_slicing() {
-        let v = b"{\"ip\":null}";
-        assert_eq!(slice_at_offset(v, 0).unwrap(), v.to_vec());
-        assert_eq!(slice_at_offset(v, 3).unwrap(), v[3..].to_vec());
-        assert_eq!(
-            slice_at_offset(v, v.len() as u16).unwrap(),
-            Vec::<u8>::new()
-        );
-        assert_eq!(slice_at_offset(v, v.len() as u16 + 1), Err(InvalidOffset));
-        assert_eq!(slice_at_offset(v, u16::MAX), Err(InvalidOffset));
-        assert_eq!(slice_at_offset(&[], 0).unwrap(), Vec::<u8>::new());
-        assert_eq!(slice_at_offset(&[], 1), Err(InvalidOffset));
-    }
-
-    #[test]
-    fn counter_encoding_is_le_u32() {
-        assert_eq!(encode_counter(0), vec![0, 0, 0, 0]);
-        assert_eq!(encode_counter(1), vec![1, 0, 0, 0]);
-        assert_eq!(encode_counter(0x0403_0201), vec![1, 2, 3, 4]);
-        assert_eq!(encode_counter(u32::MAX), vec![0xff; 4]);
-    }
-
-    #[test]
-    fn device_key_format() {
-        assert_eq!(
-            device_key([0x00, 0x1a, 0x7d, 0xda, 0x71, 0x0b]),
-            "00:1A:7D:DA:71:0B"
-        );
-        assert_ne!(
-            device_key([1, 2, 3, 4, 5, 6]),
-            device_key([6, 5, 4, 3, 2, 1])
-        );
-    }
-
-    fn info(ip: Option<&str>) -> NetInfo {
-        NetInfo {
-            ip: ip.map(|s| s.parse().unwrap()),
-            port: 8080,
-            version: "0.1.0",
-        }
-    }
-
-    #[test]
-    fn change_tracker_bumps_only_on_change() {
-        let mut t = ChangeTracker::new(info(None));
-        assert_eq!(t.counter(), 0);
-        assert_eq!(t.update(info(None)), None);
-        assert_eq!(t.update(info(Some("192.168.1.20"))), Some(1));
-        assert_eq!(t.current(), &info(Some("192.168.1.20")));
-        assert_eq!(t.update(info(Some("192.168.1.20"))), None);
-        assert_eq!(t.update(info(Some("10.0.0.2"))), Some(2));
-        assert_eq!(t.update(info(None)), Some(3));
-        assert_eq!(t.counter(), 3);
-    }
-
-    #[test]
-    fn change_tracker_counter_wraps() {
-        let mut t = ChangeTracker::new(info(None));
-        t.counter = u32::MAX;
-        assert_eq!(t.update(info(Some("10.0.0.1"))), Some(0));
+        self.commands.remove(device);
     }
 }

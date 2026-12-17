@@ -1,0 +1,151 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../design_system/design_system.dart';
+import '../../models/network.dart';
+import '../wifi/network_picker_controller.dart';
+
+/// Badge tone and label for an interface state.
+(KeelTone, String) interfaceStateBadge(InterfaceState state) => switch (state) {
+  InterfaceState.connected => (KeelTone.success, 'Connected'),
+  InterfaceState.connecting => (KeelTone.signal, 'Connecting'),
+  InterfaceState.disconnected => (KeelTone.danger, 'Not connected'),
+  InterfaceState.unavailable => (KeelTone.neutral, 'Unavailable'),
+};
+
+/// One Wi-Fi interface: network, signal, IP, the latest switch and a button
+/// to change (or, when disconnected, connect) the network.
+class InterfaceCard extends StatelessWidget {
+  const InterfaceCard({super.key, required this.iface, required this.onPick});
+
+  final NetInterface iface;
+
+  /// Opens the network picker for [iface]. Null disables the button.
+  final VoidCallback? onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KeelPalette.of(context);
+    final i = iface;
+    final (tone, label) = interfaceStateBadge(i.state);
+    final op = i.operation;
+    final busy = op?.isConnecting ?? false;
+    final canPick = onPick != null && !busy;
+    final connected = i.isConnected;
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: KeelSpace.s4),
+      padding: const EdgeInsets.all(KeelSpace.s4),
+      decoration: BoxDecoration(
+        color: p.surface,
+        border: Border.all(color: p.line, width: KeelBorder.hairline),
+        borderRadius: KeelRadius.brXs,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.wifi_sharp, size: KeelSize.iconSm, color: p.ink),
+              const SizedBox(width: KeelSpace.s2),
+              Expanded(
+                child: Text(
+                  i.name,
+                  style: KeelText.title.copyWith(color: p.ink),
+                ),
+              ),
+              KeelBadge(tone: tone, label: label),
+            ],
+          ),
+          const SizedBox(height: KeelSpace.s3),
+          if (connected || i.ssid != null) ...[
+            Text(
+              i.ssid ?? 'Unknown network',
+              style: KeelText.bodyLg.copyWith(color: p.ink),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: KeelSpace.s1),
+            Text(
+              [
+                if (i.signal != null) 'Signal ${i.signal}%',
+                i.ipv4 ?? 'No IP',
+              ].join(' · '),
+              style: KeelText.dataSm.copyWith(color: p.inkMuted),
+            ),
+          ] else
+            Text(
+              i.state == InterfaceState.unavailable
+                  ? 'Not available on the Pi.'
+                  : 'Not connected',
+              style: KeelText.body.copyWith(color: p.inkMuted),
+            ),
+          if (op != null) ...[
+            const SizedBox(height: KeelSpace.s3),
+            _OperationView(op: op),
+          ],
+          const SizedBox(height: KeelSpace.s4),
+          if (connected)
+            OutlinedButton(
+              style: KeelButtonSize.small,
+              onPressed: canPick ? onPick : null,
+              child: Text(
+                'Change network',
+                semanticsLabel: 'Change network on ${i.name}',
+              ),
+            )
+          else
+            FilledButton(
+              style: KeelButtonSize.small,
+              onPressed: canPick && i.state != InterfaceState.unavailable
+                  ? onPick
+                  : null,
+              child: Text('Connect', semanticsLabel: 'Connect ${i.name}'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OperationView extends StatelessWidget {
+  const _OperationView({required this.op});
+
+  final WifiOperation op;
+
+  @override
+  Widget build(BuildContext context) => switch (op.state) {
+    WifiOperationState.connecting => KeelStatus(
+      tone: KeelTone.signal,
+      label: 'Switching to ${op.ssid}…',
+    ),
+    WifiOperationState.succeeded => const SizedBox.shrink(),
+    WifiOperationState.failed => KeelNotice(
+      tone: KeelTone.danger,
+      title: "Couldn't connect to ${op.ssid}",
+      body: [
+        connectErrorText(op.error),
+        if (op.reverted) 'Reverted to previous network.',
+      ].join(' '),
+    ),
+  };
+}
+
+/// One Ethernet interface, read-only.
+class EthernetRow extends StatelessWidget {
+  const EthernetRow({super.key, required this.iface});
+
+  final NetInterface iface;
+
+  @override
+  Widget build(BuildContext context) {
+    final (tone, label) = interfaceStateBadge(iface.state);
+    final ip = iface.ipv4;
+    return KeelListRow(
+      title: iface.name,
+      leadIcon: Icons.settings_ethernet_sharp,
+      leadStatus: tone,
+      subtitle: KeelStatus(tone: tone, label: label),
+      trailing: ip == null ? null : Text(ip, style: KeelText.dataSm),
+    );
+  }
+}

@@ -12,15 +12,15 @@ Monorepo with a mobile app and the backend that runs on the Raspberry Pi.
 ## Commands
 Backend (run in `backend/`):
 - `cargo fmt --check && cargo clippy --all-targets -- -D warnings`
-- `cargo test`
+- `deploy/build-arm64.sh` (Linux arm64 build; Linux-only code compiles only there)
 - `cargo run -p rpi-netmgr-server` (env: `BIND_ADDR`, default `0.0.0.0:8080`; `RUST_LOG`)
 
 Frontend (run in `frontend/`):
 - `flutter analyze`
-- `flutter test`
 - `flutter run`
 
 ## Conventions
+- **No tests.** Don't write unit, widget, integration or any other automated tests, and don't add test-only code, `#[cfg(test)]` modules, `frontend/test/` files or test dev-dependencies. Quality is assured by the verifier (with reviewer and optimizer) reading and tracing the code, plus lint/analyze and builds.
 - Keep business logic in `core`; `server` only does HTTP (extract → call core → map to response).
 - Never pass user input to shell or system commands unvalidated. The server runs privileged network tooling on the Pi.
 - Add dependencies to a crate with `cargo add`. Use `[workspace.dependencies]` for anything shared by more than one crate.

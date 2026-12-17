@@ -1,5 +1,5 @@
-//! BlueZ GATT server: advertisement, Auth/Info/Changed characteristics,
-//! network-info polling and disconnect handling.
+//! BlueZ GATT server: advertisement, Auth/Info/Changed/Token/WifiCommand/
+//! WifiResult characteristics, network-info polling and disconnect handling.
 
 use std::{
     convert::Infallible,
@@ -31,18 +31,23 @@ use tokio::{
 };
 
 use super::{
-    AUTH_UUID, AuthState, CHANGED_UUID, ChangeTracker, INFO_UUID, POLL_INTERVAL, RETRY_DELAY,
-    SERVICE_UUID, agent, device_key, encode_counter, slice_at_offset,
+    ADV_MAX_INTERVAL, ADV_MIN_INTERVAL, AUTH_UUID, AuthState, BleServices, CHANGED_UUID,
+    ChangeTracker, CommandAccessError, INFO_UUID, POLL_INTERVAL, RETRY_DELAY, SERVICE_UUID,
+    TOKEN_UUID, WIFI_COMMAND_UUID, WIFI_RESULT_UUID, agent, device_key, encode_counter,
+    slice_at_offset,
+    wifi_cmd::{WriteAction, execute},
 };
 use crate::config::BleConfig;
 
 /// State shared by all characteristic callbacks. It outlives a single BlueZ
 /// session, so PIN lockouts survive a `bluetoothd` restart.
 struct Ctx {
-    /// PIN guard and disconnect-watcher claims, behind one lock.
+    /// PIN guard, disconnect-watcher claims and Wi-Fi command state, behind
+    /// one lock.
     auth: Mutex<AuthState>,
     /// Current `NetInfo` JSON served by the Info characteristic.
     info_json: RwLock<Vec<u8>>,
+    services: BleServices,
     device_name: String,
     iface: Option<String>,
     bind_addr: SocketAddr,
@@ -56,10 +61,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// dropped). Any BlueZ failure is logged and retried after [`RETRY_DELAY`];
 /// this function never returns an error, so it cannot take the HTTP server
 /// down.
-pub async fn run(config: BleConfig, bind_addr: SocketAddr, mut stop: watch::Receiver<bool>) {
+pub async fn run(
+    config: BleConfig,
+    bind_addr: SocketAddr,
+    services: BleServices,
+    mut stop: watch::Receiver<bool>,
+) {
     let ctx = Arc::new(Ctx {
         auth: Mutex::new(AuthState::new(config.pin.guard())),
         info_json: RwLock::new(Vec::new()),
+        services,
         device_name: config.device_name,
         iface: config.iface,
         bind_addr,
@@ -184,6 +195,8 @@ fn advertisement(device_name: &str) -> Advertisement {
         service_uuids: [Uuid::from_u128(SERVICE_UUID)].into_iter().collect(),
         discoverable: Some(true),
         local_name: Some(device_name.to_owned()),
+        min_interval: Some(ADV_MIN_INTERVAL),
+        max_interval: Some(ADV_MAX_INTERVAL),
         ..Default::default()
     }
 }
@@ -243,11 +256,56 @@ fn application(
         ..Default::default()
     };
 
+    let token_ctx = ctx.clone();
+    let token = Characteristic {
+        uuid: Uuid::from_u128(TOKEN_UUID),
+        read: Some(CharacteristicRead {
+            read: true,
+            encrypt_read: true,
+            fun: Box::new(move |req| {
+                let result = handle_token_read(&token_ctx, &req);
+                async move { result }.boxed()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let command_ctx = ctx.clone();
+    let wifi_command = Characteristic {
+        uuid: Uuid::from_u128(WIFI_COMMAND_UUID),
+        write: Some(CharacteristicWrite {
+            write: true,
+            encrypt_write: true,
+            method: CharacteristicWriteMethod::Fun(Box::new(move |value, req| {
+                let result = handle_wifi_command(&command_ctx, &value, &req);
+                async move { result }.boxed()
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let result_ctx = ctx.clone();
+    let wifi_result = Characteristic {
+        uuid: Uuid::from_u128(WIFI_RESULT_UUID),
+        read: Some(CharacteristicRead {
+            read: true,
+            encrypt_read: true,
+            fun: Box::new(move |req| {
+                let result = handle_wifi_result_read(&result_ctx, &req);
+                async move { result }.boxed()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
     Application {
         services: vec![Service {
             uuid: Uuid::from_u128(SERVICE_UUID),
             primary: true,
-            characteristics: vec![auth, info, changed],
+            characteristics: vec![auth, info, changed, token, wifi_command, wifi_result],
             ..Default::default()
         }],
         ..Default::default()
@@ -295,6 +353,70 @@ fn handle_info_read(ctx: &Ctx, req: &CharacteristicReadRequest) -> ReqResult<Vec
     }
     let json = ctx.info_json.read().unwrap_or_else(PoisonError::into_inner);
     slice_at_offset(&json, req.offset).map_err(|_| ReqError::InvalidOffset)
+}
+
+/// Token read: PIN-gated API token (UTF-8), honoring the long-read offset.
+/// The token is never logged.
+fn handle_token_read(ctx: &Ctx, req: &CharacteristicReadRequest) -> ReqResult<Vec<u8>> {
+    let key = device_key(req.device_address.0);
+    if !lock(&ctx.auth).is_authorized(&key, Instant::now()) {
+        tracing::debug!(device = %key, "BLE token read rejected: not authorized");
+        return Err(ReqError::NotAuthorized);
+    }
+    slice_at_offset(ctx.services.token.expose().as_bytes(), req.offset)
+        .map_err(|_| ReqError::InvalidOffset)
+}
+
+fn map_access_error(err: CommandAccessError) -> ReqError {
+    match err {
+        CommandAccessError::NotAuthorized => ReqError::NotAuthorized,
+        CommandAccessError::InvalidOffset => ReqError::InvalidOffset,
+        CommandAccessError::TooManyDevices => ReqError::Failed,
+    }
+}
+
+/// WifiCommand write: PIN-gated; reassembles the command and, once complete,
+/// runs it in the background. The payload (may hold a password) is never
+/// logged.
+fn handle_wifi_command(
+    ctx: &Arc<Ctx>,
+    value: &[u8],
+    req: &CharacteristicWriteRequest,
+) -> ReqResult<()> {
+    let key = device_key(req.device_address.0);
+    let action = lock(&ctx.auth)
+        .command_write(&key, req.offset, value, Instant::now())
+        .map_err(|err| {
+            tracing::debug!(device = %key, ?err, "BLE Wi-Fi command write rejected");
+            map_access_error(err)
+        })?;
+    let WriteAction::Run { ticket, command } = action else {
+        return Ok(());
+    };
+    let op = command.op().as_str();
+    tracing::info!(device = %key, op, "BLE Wi-Fi command");
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let execution = execute(&ctx.services.wifi, command).await;
+        if let Some(task) = execution.task {
+            tokio::spawn(task);
+        }
+        lock(&ctx.auth).command_complete(&key, ticket, execution.outcome);
+        tracing::debug!(device = %key, op, "BLE Wi-Fi command finished");
+    });
+    Ok(())
+}
+
+/// WifiResult read: PIN-gated; this device's last result, honoring the
+/// long-read offset.
+fn handle_wifi_result_read(ctx: &Ctx, req: &CharacteristicReadRequest) -> ReqResult<Vec<u8>> {
+    let key = device_key(req.device_address.0);
+    lock(&ctx.auth)
+        .command_result(&key, req.offset, Instant::now())
+        .map_err(|err| {
+            tracing::debug!(device = %key, ?err, "BLE Wi-Fi result read rejected");
+            map_access_error(err)
+        })
 }
 
 /// Sends the change counter to one notification session until the client

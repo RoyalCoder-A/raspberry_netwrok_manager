@@ -9,12 +9,19 @@
     <!-- Legacy, Android 11 and lower -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
 
+    <!-- Reading the phone's Wi-Fi SSID (network_info_plus) needs location on
+         Android 10+. Also covers the legacy BLE scan on Android 11 and lower. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- The Pi's HTTP API runs on plain HTTP on LAN IPs, which can't be listed
+         in a network security config, so cleartext is allowed app-wide. -->
     <application
         android:label="raspberry_network_manager"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -76,7 +76,6 @@ abstract class PiDiscovery {
 }
 
 /// One advertisement from a scan batch, reduced to what discovery needs.
-@visibleForTesting
 typedef ScanSighting = ({
   String bleId,
   String advName,
@@ -87,7 +86,6 @@ typedef ScanSighting = ({
 /// Name to show for a sighting: the advertised name, then the platform (GAP)
 /// name, then `''`. Prefers `advName` because iOS may cache a stale
 /// `platformName`.
-@visibleForTesting
 String discoveredName(String advName, String platformName) {
   final adv = advName.trim();
   if (adv.isNotEmpty) return adv;
@@ -99,7 +97,6 @@ String discoveredName(String advName, String platformName) {
 /// any name keeps the name seen before (e.g. an advertisement without its
 /// scan response). Returns the new unmodifiable list, or `null` if nothing
 /// changed.
-@visibleForTesting
 List<DiscoveredPi>? mergeDiscovered(
   List<DiscoveredPi> current,
   Iterable<ScanSighting> batch,
@@ -122,7 +119,6 @@ List<DiscoveredPi>? mergeDiscovered(
 
 /// The flutter_blue_plus calls discovery depends on, so the scan lifecycle
 /// can be tested without a platform.
-@visibleForTesting
 abstract class BleScanPlatform {
   Future<bool> get isSupported;
   Stream<BluetoothAdapterState> get adapterState;
@@ -141,7 +137,6 @@ abstract class BleScanPlatform {
 /// [PiDiscovery] on top of a [BleScanPlatform]. Scans are serialised: a new
 /// scan starts only after the previous one has fully stopped, so a late
 /// `stopScan` of a cancelled scan can't kill the next one.
-@visibleForTesting
 class PlatformPiDiscovery implements PiDiscovery {
   PlatformPiDiscovery(
     this._platform, {
@@ -213,12 +208,10 @@ class PlatformPiDiscovery implements PiDiscovery {
       if (scanError != null) {
         debugPrint('PiDiscovery: scan error: $scanError');
         // Shared with PresenceScanner so both report failures identically.
-        // ignore: invalid_use_of_visible_for_testing_member
         emit(DiscoveryFailed(reasonForScanError(scanError)));
       }
     } catch (e) {
       debugPrint('PiDiscovery: scan failed: $e');
-      // ignore: invalid_use_of_visible_for_testing_member
       emit(DiscoveryFailed(reasonForScanError(e)));
     } finally {
       requestStop();
@@ -238,7 +231,6 @@ class PlatformPiDiscovery implements PiDiscovery {
           adapterSettleTimeout,
           onTimeout: () => _platform.adapterStateNow,
         );
-    // ignore: invalid_use_of_visible_for_testing_member
     return failureForAdapterState(state);
   }
 

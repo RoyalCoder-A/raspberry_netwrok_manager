@@ -1,11 +1,15 @@
+mod auth;
 mod ble;
 mod config;
 mod error;
+mod net;
 mod routes;
 mod state;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use anyhow::Context;
+use rpi_netmgr_core::{token::ApiToken, wifi::WifiService};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -25,10 +29,19 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env()?;
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let ble_task = spawn_ble(&config, stop_rx);
+    let token = Arc::new(load_token(&config).await?);
+    let wifi = Arc::new(WifiService::new(net::backend()));
 
-    let app = routes::app(AppState::default());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ble_task = spawn_ble(&config, Arc::clone(&wifi), Arc::clone(&token), stop_rx);
+
+    let state = AppState {
+        wifi,
+        token,
+        bind_addr: config.bind_addr,
+        ble_iface: config.ble.as_ref().and_then(|b| b.iface.clone()),
+    };
+    let app = routes::app(state);
     let listener = TcpListener::bind(config.bind_addr).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
 
@@ -50,8 +63,27 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Starts the BLE IP discovery task if it is enabled and supported.
-fn spawn_ble(config: &Config, stop: watch::Receiver<bool>) -> Option<JoinHandle<()>> {
+/// Loads the API token from `API_TOKEN_FILE`, creating it on first start.
+/// The token itself is never logged.
+async fn load_token(config: &Config) -> anyhow::Result<ApiToken> {
+    let path = config.api_token_file.clone();
+    let shown = path.display().to_string();
+    let token = tokio::task::spawn_blocking(move || ApiToken::load_or_create(&path))
+        .await
+        .context("API token task failed")?
+        .with_context(|| format!("loading or creating the API token file {shown}"))?;
+    tracing::info!("API token loaded from {shown}");
+    Ok(token)
+}
+
+/// Starts the BLE task (IP discovery and BLE Wi-Fi management) if it is
+/// enabled and supported.
+fn spawn_ble(
+    config: &Config,
+    wifi: Arc<WifiService>,
+    token: Arc<ApiToken>,
+    stop: watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
     if config.ble_unsupported {
         tracing::warn!("BLE_ENABLED is set, but BLE is only supported on Linux; skipping BLE");
     }
@@ -62,12 +94,18 @@ fn spawn_ble(config: &Config, stop: watch::Receiver<bool>) -> Option<JoinHandle<
 
     #[cfg(target_os = "linux")]
     {
-        Some(tokio::spawn(ble::run(ble_config, config.bind_addr, stop)))
+        let services = ble::BleServices { wifi, token };
+        Some(tokio::spawn(ble::run(
+            ble_config,
+            config.bind_addr,
+            services,
+            stop,
+        )))
     }
     #[cfg(not(target_os = "linux"))]
     {
         // `Config` never enables BLE on unsupported platforms.
-        let _ = (ble_config, stop);
+        let _ = (ble_config, wifi, token, stop);
         None
     }
 }

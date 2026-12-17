@@ -45,7 +45,7 @@ All artifacts live in `docs/features/<YYYY-MM-DD>-<kebab-slug>/`:
 ## Risks / notes
 - …
 ```
-Rules: two WPs that run in parallel never own the same file. Every acceptance criterion must be testable.
+Rules: two WPs that run in parallel never own the same file. Every acceptance criterion must be verifiable by reading and tracing the code, or by lint/analyze/build. **The workflow writes no automated tests** (no test files, test modules or test-only dependencies); the verifier assures quality.
 
 ---
 

@@ -1,0 +1,382 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../ble/pi_link.dart';
+import '../../data/pi_secrets.dart';
+import '../../design_system/design_system.dart';
+import '../../models/network.dart';
+import '../../models/pi.dart';
+import '../../net/phone_wifi.dart';
+import '../wifi/network_picker_page.dart';
+import 'dashboard_controller.dart';
+import 'interface_card.dart';
+import 'pin_dialog.dart';
+
+/// Dashboard of one Pi: its IP, status and network interfaces. Each Wi-Fi
+/// interface can be switched to another network.
+///
+/// Uses [link] while visible and disconnects it when closed.
+class DashboardPage extends StatefulWidget {
+  const DashboardPage({
+    super.key,
+    required this.pi,
+    required this.link,
+    required this.secrets,
+    required this.apiClientFactory,
+    required this.phoneWifi,
+    this.pollInterval = const Duration(seconds: 2),
+    this.pollTimeout = const Duration(seconds: 45),
+  });
+
+  final Pi pi;
+  final PiLink link;
+  final PiSecrets secrets;
+  final PiApiClientFactory apiClientFactory;
+  final PhoneWifi phoneWifi;
+
+  /// Network picker polling (see `NetworkPickerController`).
+  final Duration pollInterval;
+  final Duration pollTimeout;
+
+  /// Status badge tone and label of a dashboard phase.
+  static (KeelTone, String) statusOf(DashboardPhase phase) => switch (phase) {
+    DashboardPhase.connecting ||
+    DashboardPhase.needsPin ||
+    DashboardPhase.authorizing ||
+    DashboardPhase.loading => (KeelTone.signal, 'Connecting'),
+    DashboardPhase.online => (KeelTone.success, 'Online'),
+    DashboardPhase.noNetwork => (KeelTone.warning, 'No network'),
+    DashboardPhase.unreachable => (KeelTone.warning, 'Unreachable'),
+    DashboardPhase.failed => (KeelTone.danger, 'Failed'),
+  };
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage> {
+  late final DashboardController _controller = DashboardController(
+    pi: widget.pi,
+    link: widget.link,
+    secrets: widget.secrets,
+    apiClientFactory: widget.apiClientFactory,
+  );
+
+  bool _pinOpen = false;
+  bool _pickerOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onChanged);
+    _controller.start();
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onChanged);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onChanged() {
+    if (!mounted) return;
+    final c = _controller;
+    if (c.phase == DashboardPhase.needsPin) {
+      // Not over the picker: the dialog's Cancel would pop the picker
+      // instead of the dashboard. Asked once the picker closes.
+      if (!_pickerOpen) _askPin();
+      return;
+    }
+    if (_pickerOpen || _pinOpen) return;
+    final iface = c.takeAutoPickerInterface();
+    if (iface != null) _openPicker(iface);
+  }
+
+  Future<void> _askPin() async {
+    if (_pinOpen) return;
+    _pinOpen = true;
+    final stay = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PinDialog(controller: _controller),
+    );
+    _pinOpen = false;
+    if (!mounted) return;
+    if (stay != true) {
+      Navigator.of(context).maybePop();
+      return;
+    }
+    _onChanged();
+  }
+
+  Future<void> _openPicker(String iface) async {
+    if (_pickerOpen) return;
+    _pickerOpen = true;
+    final c = _controller;
+    final attempted = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => NetworkPickerPage(
+          iface: iface,
+          transport: c.transport,
+          fallback: c.fallbackTransport,
+          phoneWifi: widget.phoneWifi,
+          pollInterval: widget.pollInterval,
+          pollTimeout: widget.pollTimeout,
+        ),
+      ),
+    );
+    _pickerOpen = false;
+    if (!mounted) return;
+    if (c.phase == DashboardPhase.needsPin) {
+      // Deferred while the picker was open.
+      _onChanged();
+      return;
+    }
+    // The Pi may have moved networks: re-read Info over BLE and reload.
+    if (attempted == true) await c.refresh();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _controller,
+      builder: (context, _) {
+        final c = _controller;
+        final status = c.status;
+        final name = widget.pi.name.trim();
+        return PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            // Disconnect now, not after the exit animation, so the link
+            // drop isn't shown as a failure.
+            if (didPop) c.close();
+          },
+          child: Scaffold(
+            appBar: AppBar(
+              title: Text(name.isEmpty ? 'Pi' : name),
+              actions: [
+                IconButton(
+                  tooltip: 'Reload',
+                  onPressed: c.refreshing ? null : c.refresh,
+                  icon: const Icon(Icons.refresh_sharp),
+                ),
+                const SizedBox(width: KeelSpace.s1),
+              ],
+            ),
+            body: RefreshIndicator(
+              onRefresh: c.refresh,
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                children: [
+                  _Header(controller: c, name: name),
+                  ..._notices(c),
+                  if (status != null && c.phase != DashboardPhase.failed) ...[
+                    // Nothing to list while NetworkManager is down.
+                    if (!c.networkManagerDown) ..._interfaces(status),
+                  ] else if (c.phase != DashboardPhase.failed)
+                    _Waiting(phase: c.phase),
+                  const SizedBox(height: KeelSpace.s8),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  List<Widget> _notices(DashboardController c) {
+    final ip = c.info?.ip;
+    final notice = switch (c.phase) {
+      DashboardPhase.noNetwork => const KeelNotice(
+        tone: KeelTone.warning,
+        title: 'The Pi has no network',
+        body: 'Connect a Wi-Fi interface below. Managing over Bluetooth.',
+      ),
+      DashboardPhase.unreachable => KeelNotice(
+        tone: KeelTone.warning,
+        title: "Can't reach the Pi at $ip",
+        body:
+            'Put this phone on the same network to use it directly. '
+            'Managing over Bluetooth.',
+      ),
+      DashboardPhase.failed => KeelNotice(
+        tone: KeelTone.danger,
+        title: "Can't manage the Pi",
+        body: c.error,
+      ),
+      _ => null,
+    };
+    const padding = EdgeInsets.fromLTRB(
+      KeelSpace.s4,
+      KeelSpace.s2,
+      KeelSpace.s4,
+      0,
+    );
+    return [
+      if (notice != null) Padding(padding: padding, child: notice),
+      if (c.networkManagerDown && c.phase != DashboardPhase.failed)
+        const Padding(
+          padding: padding,
+          child: KeelNotice(
+            tone: KeelTone.warning,
+            title: "NetworkManager isn't running on the Pi",
+            body:
+                "Wi-Fi can't be listed or changed until it runs. Start it on "
+                'the Pi, then reload.',
+          ),
+        ),
+      if (c.phase == DashboardPhase.failed)
+        Padding(
+          padding: const EdgeInsets.all(KeelSpace.s4),
+          child: FilledButton(
+            style: KeelButtonSize.large,
+            onPressed: c.retry,
+            child: const Text('Retry'),
+          ),
+        ),
+    ];
+  }
+
+  List<Widget> _interfaces(NetworkStatus status) {
+    final wifi = status.wifiInterfaces;
+    final ethernet = status.ethernetInterfaces;
+    return [
+      KeelOverline('Wi-Fi · ${wifi.length}'),
+      if (wifi.isEmpty)
+        const _Hint('No Wi-Fi interfaces.')
+      else
+        for (final (n, i) in wifi.indexed) ...[
+          if (n > 0) const SizedBox(height: KeelSpace.s3),
+          InterfaceCard(
+            key: ValueKey('iface-${i.name}'),
+            iface: i,
+            onPick: () => _openPicker(i.name),
+          ),
+        ],
+      if (ethernet.isNotEmpty) ...[
+        const KeelOverline('Ethernet'),
+        KeelList(
+          children: [
+            for (final i in ethernet)
+              EthernetRow(key: ValueKey('iface-${i.name}'), iface: i),
+          ],
+        ),
+      ],
+    ];
+  }
+}
+
+class _Header extends StatelessWidget {
+  const _Header({required this.controller, required this.name});
+
+  final DashboardController controller;
+  final String name;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KeelPalette.of(context);
+    final c = controller;
+    final info = c.info;
+    final (tone, label) = DashboardPage.statusOf(c.phase);
+    final String address;
+    if (info == null) {
+      address = '—';
+    } else if (info.ip == null) {
+      address = 'No network';
+    } else {
+      address = '${info.ip}:${info.port}';
+    }
+    final version = c.status?.version ?? info?.version;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        KeelSpace.s4,
+        KeelSpace.s4,
+        KeelSpace.s4,
+        KeelSpace.s2,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  name.isEmpty ? 'Pi' : name,
+                  style: KeelText.headline.copyWith(color: p.ink),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              KeelBadge(tone: tone, label: label, showDot: true),
+            ],
+          ),
+          const SizedBox(height: KeelSpace.s2),
+          Text(
+            address,
+            key: const ValueKey('dashboard-address'),
+            style: KeelText.data.copyWith(color: p.ink),
+          ),
+          if (version != null) ...[
+            const SizedBox(height: KeelSpace.s1),
+            Text(
+              'Version $version',
+              style: KeelText.bodySm.copyWith(color: p.inkMuted),
+            ),
+          ],
+          if (c.refreshing) ...[
+            const SizedBox(height: KeelSpace.s2),
+            const KeelStatus(tone: KeelTone.signal, label: 'Updating'),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _Waiting extends StatelessWidget {
+  const _Waiting({required this.phase});
+
+  final DashboardPhase phase;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = switch (phase) {
+      DashboardPhase.connecting => 'Connecting over Bluetooth…',
+      DashboardPhase.needsPin => 'Waiting for the PIN…',
+      DashboardPhase.authorizing => 'Unlocking…',
+      _ => 'Loading…',
+    };
+    return Padding(
+      padding: const EdgeInsets.all(KeelSpace.s8),
+      child: Column(
+        children: [
+          // No spinner while waiting for the user.
+          if (phase != DashboardPhase.needsPin) ...[
+            const CircularProgressIndicator(),
+            const SizedBox(height: KeelSpace.s4),
+          ],
+          _Hint(label),
+        ],
+      ),
+    );
+  }
+}
+
+class _Hint extends StatelessWidget {
+  const _Hint(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KeelPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: KeelSpace.s4),
+      child: Text(
+        text,
+        style: KeelText.bodySm.copyWith(color: p.inkMuted),
+        textAlign: TextAlign.center,
+      ),
+    );
+  }
+}

@@ -1,10 +1,15 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'api/pi_api_client.dart';
 import 'ble/pi_discovery.dart';
+import 'ble/pi_link.dart';
 import 'ble/presence_scanner.dart';
 import 'data/pi_repository.dart';
+import 'data/pi_secrets.dart';
 import 'design_system/design_system.dart';
+import 'features/dashboard/dashboard_controller.dart';
 import 'features/pi_list/pi_list_page.dart';
+import 'net/phone_wifi.dart';
 
 void main() {
   final repository = SharedPrefsPiRepository();
@@ -13,6 +18,11 @@ void main() {
       repository: repository,
       scanner: FlutterBluePlusPresenceScanner(),
       discovery: FlutterBluePlusPiDiscovery(),
+      secrets: SecureStoragePiSecrets(),
+      phoneWifi: PlatformPhoneWifi(),
+      linkFactory: FlutterBluePlusPiLink.new,
+      apiClientFactory: (host, port, token) =>
+          HttpPiApiClient(host: host, port: port, token: token),
     ),
   );
 }
@@ -23,11 +33,19 @@ class App extends StatelessWidget {
     required this.repository,
     required this.scanner,
     required this.discovery,
+    required this.secrets,
+    required this.phoneWifi,
+    required this.linkFactory,
+    required this.apiClientFactory,
   });
 
   final PiRepository repository;
   final PresenceScanner scanner;
   final PiDiscovery discovery;
+  final PiSecrets secrets;
+  final PhoneWifi phoneWifi;
+  final PiLink Function() linkFactory;
+  final PiApiClientFactory apiClientFactory;
 
   @override
   Widget build(BuildContext context) {
@@ -41,6 +59,10 @@ class App extends StatelessWidget {
         repository: repository,
         scanner: scanner,
         discovery: discovery,
+        secrets: secrets,
+        phoneWifi: phoneWifi,
+        linkFactory: linkFactory,
+        apiClientFactory: apiClientFactory,
       ),
     );
   }

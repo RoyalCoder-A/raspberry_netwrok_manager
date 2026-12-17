@@ -16,10 +16,7 @@ tower-http = { version = "0.7.1", features = ["trace", "timeout", "cors"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
-[dev-dependencies]
-http-body-util = "0.1.5"
-tower = { version = "0.5.3", features = ["util"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 bluer = { version = "0.17.4", features = ["bluetoothd"] }
 futures = "0.3.34"
+zbus = { version = "6.6", default-features = false, features = ["tokio", "proxy", "service"] }

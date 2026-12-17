@@ -20,13 +20,9 @@ abstract class PiRepository {
 /// [PiRepository] backed by [SharedPreferencesAsync], storing all Pis as a
 /// single JSON list under [storageKey].
 class SharedPrefsPiRepository implements PiRepository {
-  SharedPrefsPiRepository({SharedPreferencesAsync? prefs}) : _injected = prefs;
-
   static const storageKey = 'pis.v1';
 
-  final SharedPreferencesAsync? _injected;
-  late final SharedPreferencesAsync _prefs =
-      _injected ?? SharedPreferencesAsync();
+  late final SharedPreferencesAsync _prefs = SharedPreferencesAsync();
 
   /// Serialises read-modify-write operations so concurrent saves don't lose
   /// updates.

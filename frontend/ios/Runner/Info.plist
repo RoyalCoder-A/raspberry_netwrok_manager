@@ -68,5 +68,14 @@
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Finds your Raspberry Pis nearby over Bluetooth.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Talks to your Raspberry Pis on the local network to show and change their network settings.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Reads the name of the Wi-Fi network your phone is on, so you can connect your Raspberry Pi to the same network.</string>
 </dict>
 </plist>

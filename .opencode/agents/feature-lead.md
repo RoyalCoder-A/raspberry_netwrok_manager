@@ -55,4 +55,5 @@ Write `SUMMARY.md` using the summary template. Keep it short and clear. Then giv
 ## Rules
 - Never skip the approval gate in Phase 1.
 - Never mark something as passed unless every validator has returned PASS.
-- Report honestly. If tests could not be run, say so.
+- No tests: never plan, request or accept automated tests or test-only code. Acceptance criteria are verified by the verifier tracing the code, plus lint/analyze and builds.
+- Report honestly. If lint, analyze or builds could not be run, say so.

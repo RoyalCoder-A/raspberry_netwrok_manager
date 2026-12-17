@@ -18,10 +18,7 @@ class AddPiController extends ChangeNotifier {
     required this._discovery,
     this.scanTimeout = const Duration(seconds: 15),
     this.earlyEndSlack = const Duration(seconds: 2),
-    DateTime Function()? now,
-    Random? random,
-  }) : _now = now ?? DateTime.now,
-       _random = random ?? _defaultRandom();
+  });
 
   /// Longest name a saved Pi may have, in characters (after trimming).
   static const maxNameLength = 32;
@@ -31,8 +28,7 @@ class AddPiController extends ChangeNotifier {
 
   final PiRepository _repository;
   final PiDiscovery _discovery;
-  final DateTime Function() _now;
-  final Random _random;
+  final Random _random = _defaultRandom();
 
   /// How long each discovery scan runs.
   final Duration scanTimeout;
@@ -98,7 +94,7 @@ class AddPiController extends ChangeNotifier {
     _scanning = true;
     _notify();
 
-    final startedAt = _now();
+    final startedAt = DateTime.now();
     final before = _results;
     var failed = false;
     _sub = _discovery
@@ -126,7 +122,7 @@ class AddPiController extends ChangeNotifier {
           onDone: () {
             if (_disposed || generation != _generation) return;
             _sub = null;
-            final ranFor = _now().difference(startedAt);
+            final ranFor = DateTime.now().difference(startedAt);
             final endedEarly = scanTimeout - ranFor > earlyEndSlack;
             if (!failed && endedEarly && !restarted) {
               debugPrint('AddPiController: scan ended early; restarting');
@@ -226,7 +222,7 @@ class AddPiController extends ChangeNotifier {
   /// Microsecond timestamp plus 32 random bits, both base 36/hex.
   String _newId() {
     String make() {
-      final time = _now().microsecondsSinceEpoch.toRadixString(36);
+      final time = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
       final rand = _random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0');
       return '$time-$rand';
     }

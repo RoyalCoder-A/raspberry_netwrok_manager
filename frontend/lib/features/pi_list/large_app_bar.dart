@@ -15,10 +15,6 @@ class KeelLargeSliverAppBar extends StatelessWidget {
   final String title;
   final List<Widget> actions;
 
-  /// Key of the bar's background box (carries `shadow-sm` when collapsed).
-  @visibleForTesting
-  static const backgroundKey = ValueKey('keel-large-app-bar-background');
-
   /// Space the expanded title takes below the toolbar: 8px gap, one
   /// `display` line, 12px bottom padding.
   static double get _titleBlock =>
@@ -54,7 +50,6 @@ class _LargeBarBackground extends StatelessWidget {
     final p = KeelPalette.of(context);
     final collapsed = _expandedFraction(context) == 0;
     return DecoratedBox(
-      key: KeelLargeSliverAppBar.backgroundKey,
       decoration: BoxDecoration(
         // The shadow is drawn under the box, so the box needs the bar's fill.
         color: Theme.of(context).appBarTheme.backgroundColor ?? p.surface,

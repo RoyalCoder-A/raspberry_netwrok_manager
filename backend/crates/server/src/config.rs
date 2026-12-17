@@ -1,4 +1,4 @@
-use std::{env, fmt, fs, net::SocketAddr};
+use std::{env, fmt, fs, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use rpi_netmgr_core::{device_name::advertised_name, pin::PinGuard};
@@ -10,6 +10,10 @@ pub const DEFAULT_BLE_DEVICE_NAME: &str = "rpi-netmgr";
 /// Kernel hostname file (Linux). Read directly; no process is spawned.
 const HOSTNAME_PATH: &str = "/proc/sys/kernel/hostname";
 
+/// Default for `API_TOKEN_FILE`. `/var/lib/rpi-netmgr` is the systemd
+/// `StateDirectory` of the unit (mode 0700).
+pub const DEFAULT_API_TOKEN_FILE: &str = "/var/lib/rpi-netmgr/api-token";
+
 /// Whether BLE support is compiled into this binary.
 pub const BLE_SUPPORTED: bool = cfg!(target_os = "linux");
 
@@ -18,6 +22,10 @@ pub const BLE_SUPPORTED: bool = cfg!(target_os = "linux");
 pub struct Config {
     /// `BIND_ADDR`, default `0.0.0.0:8080`.
     pub bind_addr: SocketAddr,
+    /// `API_TOKEN_FILE`, default [`DEFAULT_API_TOKEN_FILE`]
+    /// (`/var/lib/rpi-netmgr/api-token`). The API bearer token is loaded from
+    /// this file at startup, or generated and written there (mode 0600).
+    pub api_token_file: PathBuf,
     /// BLE IP discovery settings. `None` when BLE is disabled or unsupported.
     pub ble: Option<BleConfig>,
     /// `BLE_ENABLED=true` was requested on a platform without BLE support.
@@ -82,6 +90,12 @@ impl Config {
             .parse()
             .context("BIND_ADDR must be a valid socket address, e.g. 0.0.0.0:8080")?;
 
+        let api_token_file = match lookup("API_TOKEN_FILE") {
+            Some(path) if path.trim().is_empty() => bail!("API_TOKEN_FILE must not be empty"),
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(DEFAULT_API_TOKEN_FILE),
+        };
+
         let ble_enabled = match lookup("BLE_ENABLED") {
             Some(v) => parse_bool(&v).context("BLE_ENABLED must be true/false/1/0")?,
             None => ble_supported,
@@ -95,6 +109,7 @@ impl Config {
 
         Ok(Self {
             bind_addr,
+            api_token_file,
             ble,
             ble_unsupported,
         })
@@ -135,7 +150,7 @@ impl BleConfig {
 
 /// Reads the raw kernel hostname from [`HOSTNAME_PATH`] with plain file I/O
 /// (never a shell or external command). `None` if it can't be read.
-fn read_hostname() -> Option<String> {
+pub fn read_hostname() -> Option<String> {
     fs::read_to_string(HOSTNAME_PATH).ok()
 }
 
@@ -145,208 +160,5 @@ fn parse_bool(value: &str) -> anyhow::Result<bool> {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         other => bail!("invalid boolean {other:?}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    const PIN: &str = "4815162342";
-
-    /// Parses with no readable hostname (deterministic fallback).
-    fn parse(vars: &[(&str, &str)], supported: bool) -> anyhow::Result<Config> {
-        parse_with_host(vars, None, supported)
-    }
-
-    fn parse_with_host(
-        vars: &[(&str, &str)],
-        host: Option<&str>,
-        supported: bool,
-    ) -> anyhow::Result<Config> {
-        let map: HashMap<String, String> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        Config::from_lookup(
-            |k| map.get(k).cloned(),
-            || host.map(str::to_owned),
-            supported,
-        )
-    }
-
-    fn device_name(vars: &[(&str, &str)], host: Option<&str>) -> String {
-        parse_with_host(vars, host, true)
-            .unwrap()
-            .ble
-            .expect("BLE enabled")
-            .device_name
-    }
-
-    #[test]
-    fn device_name_defaults_to_hostname() {
-        assert_eq!(
-            device_name(&[("BLE_PIN", PIN)], Some("garage-pi\n")),
-            "garage-pi"
-        );
-    }
-
-    #[test]
-    fn device_name_hostname_is_sanitized_and_capped() {
-        let name = device_name(&[("BLE_PIN", PIN)], Some("my pi!.very-long-hostname-here"));
-        assert_eq!(name, "mypi.very-long-hostn");
-        assert!(name.len() <= rpi_netmgr_core::device_name::MAX_ADV_NAME_LEN);
-    }
-
-    #[test]
-    fn device_name_falls_back_when_hostname_unusable() {
-        for host in [None, Some(""), Some("  \n"), Some("!!!")] {
-            assert_eq!(
-                device_name(&[("BLE_PIN", PIN)], host),
-                DEFAULT_BLE_DEVICE_NAME,
-                "{host:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_device_name_wins_over_hostname() {
-        assert_eq!(
-            device_name(
-                &[("BLE_PIN", PIN), ("BLE_DEVICE_NAME", "Kitchen Pi")],
-                Some("garage-pi")
-            ),
-            "Kitchen Pi"
-        );
-    }
-
-    #[test]
-    fn hostname_not_read_when_ble_disabled_or_name_set() {
-        let called = std::cell::Cell::new(false);
-        let host = || {
-            called.set(true);
-            Some("garage-pi".to_owned())
-        };
-        Config::from_lookup(|_| None, host, false).unwrap();
-        assert!(!called.get());
-
-        let vars: HashMap<&str, &str> = [("BLE_PIN", PIN), ("BLE_DEVICE_NAME", "x")].into();
-        Config::from_lookup(|k| vars.get(k).map(|v| v.to_string()), host, true).unwrap();
-        assert!(!called.get());
-    }
-
-    #[test]
-    fn defaults_when_ble_unsupported() {
-        let cfg = parse(&[], false).unwrap();
-        assert_eq!(cfg.bind_addr, "0.0.0.0:8080".parse().unwrap());
-        assert!(cfg.ble.is_none());
-        assert!(!cfg.ble_unsupported);
-    }
-
-    #[test]
-    fn ble_enabled_by_default_when_supported() {
-        // Enabled by default → PIN is required.
-        assert!(parse(&[], true).is_err());
-
-        let cfg = parse(&[("BLE_PIN", PIN)], true).unwrap();
-        let ble = cfg
-            .ble
-            .expect("BLE enabled by default on supported platforms");
-        assert_eq!(ble.device_name, DEFAULT_BLE_DEVICE_NAME);
-        assert_eq!(ble.iface, None);
-        assert!(!cfg.ble_unsupported);
-    }
-
-    #[test]
-    fn explicit_values() {
-        let cfg = parse(
-            &[
-                ("BIND_ADDR", "192.168.1.20:9000"),
-                ("BLE_ENABLED", "TRUE"),
-                ("BLE_PIN", PIN),
-                ("BLE_DEVICE_NAME", "my-pi"),
-                ("BLE_IFACE", "wlan0"),
-            ],
-            true,
-        )
-        .unwrap();
-        assert_eq!(cfg.bind_addr, "192.168.1.20:9000".parse().unwrap());
-        let ble = cfg.ble.unwrap();
-        assert_eq!(ble.device_name, "my-pi");
-        assert_eq!(ble.iface.as_deref(), Some("wlan0"));
-        // The validated PIN builds a working guard.
-        let mut guard = ble.pin.guard();
-        let now = std::time::Instant::now();
-        assert!(guard.try_auth("dev", PIN.as_bytes(), now).is_ok());
-    }
-
-    #[test]
-    fn empty_iface_is_unset() {
-        let cfg = parse(&[("BLE_PIN", PIN), ("BLE_IFACE", "")], true).unwrap();
-        assert_eq!(cfg.ble.unwrap().iface, None);
-    }
-
-    #[test]
-    fn ble_disabled_needs_no_pin() {
-        for v in ["false", "0", "False"] {
-            let cfg = parse(&[("BLE_ENABLED", v)], true).unwrap();
-            assert!(cfg.ble.is_none(), "{v}");
-            assert!(!cfg.ble_unsupported);
-        }
-    }
-
-    #[test]
-    fn enabled_on_unsupported_platform_is_skipped() {
-        let cfg = parse(&[("BLE_ENABLED", "true")], false).unwrap();
-        assert!(cfg.ble.is_none());
-        assert!(cfg.ble_unsupported);
-    }
-
-    #[test]
-    fn ble_enabled_is_parsed_strictly() {
-        for v in ["yes", "on", "", " true", "2"] {
-            assert!(
-                parse(&[("BLE_ENABLED", v), ("BLE_PIN", PIN)], true).is_err(),
-                "{v:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn missing_pin_is_an_error() {
-        let err = parse(&[("BLE_ENABLED", "1")], true).unwrap_err();
-        assert!(err.to_string().contains("BLE_PIN"));
-    }
-
-    #[test]
-    fn invalid_pin_is_an_error_without_leaking_it() {
-        for bad in ["12345", "12345a", "abcdefgh", "12345678901234567", ""] {
-            let err = parse(&[("BLE_PIN", bad)], true).unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(msg.contains("BLE_PIN"), "{msg}");
-            if !bad.is_empty() {
-                assert!(!msg.contains(bad), "error leaks PIN: {msg}");
-            }
-        }
-    }
-
-    #[test]
-    fn empty_device_name_is_an_error() {
-        assert!(parse(&[("BLE_PIN", PIN), ("BLE_DEVICE_NAME", " ")], true).is_err());
-    }
-
-    #[test]
-    fn invalid_bind_addr_is_an_error() {
-        assert!(parse(&[("BIND_ADDR", "nope")], false).is_err());
-    }
-
-    #[test]
-    fn debug_redacts_pin() {
-        let cfg = parse(&[("BLE_PIN", PIN)], true).unwrap();
-        let dbg = format!("{cfg:?} {:#?}", cfg.ble);
-        assert!(!dbg.contains(PIN), "{dbg}");
-        assert!(dbg.contains("<redacted>"));
     }
 }

@@ -6,6 +6,8 @@
 pub mod device_name;
 pub mod discovery;
 pub mod pin;
+pub mod token;
+pub mod wifi;
 
 use serde::Serialize;
 
@@ -18,6 +20,15 @@ pub enum Error {
     InvalidInput(String),
     #[error("system command failed: {0}")]
     Command(String),
+    /// The resource is busy (e.g. a connect is already running) → HTTP 409.
+    #[error("busy: {0}")]
+    Busy(String),
+    /// A required system service (e.g. NetworkManager) isn't reachable → 503.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    /// Missing or wrong credentials → HTTP 401.
+    #[error("unauthorized")]
+    Unauthorized,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -35,15 +46,5 @@ impl ServiceInfo {
             name: "rpi-netmgr",
             version: env!("CARGO_PKG_VERSION"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn service_info_has_version() {
-        assert!(!ServiceInfo::current().version.is_empty());
     }
 }

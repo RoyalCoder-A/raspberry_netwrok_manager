@@ -6,7 +6,8 @@ plugins {
 
 android {
     namespace = "com.rpinetmgr.raspberry_network_manager"
-    compileSdk = flutter.compileSdkVersion
+    // permission_handler_android requires compileSdk >= 37 (Flutter default is 36).
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
