@@ -2,15 +2,16 @@ use std::{fmt, net::Ipv4Addr, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use rpi_netmgr_core::{
     ServiceInfo,
     discovery::current_net_info,
+    vpn::{self, CreateVpn, Created, UpdateVpn, VpnConfig, VpnList},
     wifi::{ConnectRequest, InterfaceStatus, Operation, WifiNetwork},
 };
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,17 @@ fn api_v1(state: AppState) -> Router<AppState> {
         .route("/wifi/{iface}/connect", post(wifi_connect))
         .route("/wifi/{iface}/free", post(wifi_free))
         .route("/wifi/{iface}/unfree", post(wifi_unfree))
+        // Only `POST /vpn` reads a body here; the limit covers a maximal
+        // config plus JSON escaping and the other fields.
+        .route(
+            "/vpn",
+            get(vpn_list)
+                .post(vpn_create)
+                .layer(DefaultBodyLimit::max(VPN_CREATE_BODY_LIMIT)),
+        )
+        .route("/vpn/{id}", patch(vpn_update).delete(vpn_delete))
+        .route("/vpn/{id}/connect", post(vpn_connect))
+        .route("/vpn/{id}/disconnect", post(vpn_disconnect))
         // `route_layer`: unknown paths stay 404 instead of turning into 401.
         .route_layer(middleware::from_fn_with_state(state, require_bearer));
     Router::new().route("/health", get(health)).merge(protected)
@@ -122,7 +134,7 @@ async fn wifi_connect(
     let Json(body) = match body {
         Ok(body) => body,
         // Never echo serde's message: it can quote parts of the body.
-        Err(rejection) => return Ok(bad_body(&rejection)),
+        Err(rejection) => return Ok(bad_body(&rejection, WIFI_CONNECT_SHAPE)),
     };
     let req = ConnectRequest::new(body.ssid, body.password)?;
     let started = state.wifi.start_connect(&iface, req).await?;
@@ -162,19 +174,123 @@ async fn wifi_unfree(
     Ok(Json(InterfaceResponse { interface }))
 }
 
-fn bad_body(rejection: &JsonRejection) -> Response {
+// ---------------------------------------------------------------------------
+// VPN
+//
+// Over HTTP only (uploading a config over BLE is impractical). Request bodies
+// hold config text (keys) and passwords: they are never logged, and their
+// `Debug` impls in core redact them. Core's create/update/connect/
+// disconnect/delete do a few small `fsync`ed file writes inline; that is
+// accepted on the multi-threaded runtime (as documented on `VpnService`).
+// ---------------------------------------------------------------------------
+
+/// Body limit of `POST /vpn`: a config of up to
+/// [`vpn::CONFIG_MAX_BYTES`] (256 KiB) plus JSON escaping and other fields.
+const VPN_CREATE_BODY_LIMIT: usize = 512 * 1024;
+
+/// Generic hint for malformed VPN request bodies (never serde's message).
+const VPN_BODY_SHAPE: &str = "body must be a JSON object with the documented VPN fields";
+
+/// `{"config": VpnConfig}` (PATCH, connect, disconnect).
+#[derive(Debug, Serialize)]
+struct VpnConfigResponse {
+    config: VpnConfig,
+}
+
+/// Parses the `{id}` path segment: 1–[`vpn::MAX_CONFIGS`], else 404 with a
+/// generic message (the segment is never echoed).
+fn vpn_id(raw: &str) -> Result<u8, ApiError> {
+    raw.parse::<u8>()
+        .ok()
+        .filter(|id| (1..=vpn::MAX_CONFIGS).contains(id))
+        .ok_or_else(|| rpi_netmgr_core::Error::NotFound("VPN config".into()).into())
+}
+
+/// `GET /vpn`: every stored config with its live state.
+async fn vpn_list(State(state): State<AppState>) -> Result<Json<VpnList>, ApiError> {
+    Ok(Json(state.vpn.list().await?))
+}
+
+/// `POST /vpn`: uploads a config. 201 `{"config","ignored"}`.
+async fn vpn_create(
+    State(state): State<AppState>,
+    body: Result<Json<CreateVpn>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, VPN_BODY_SHAPE)),
+    };
+    let created: Created = state.vpn.create(body).await?;
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+/// `PATCH /vpn/{id}`: renames and/or changes credentials or proxy
+/// (omitted = unchanged, `null` = remove). 200 `{"config"}`.
+async fn vpn_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateVpn>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = vpn_id(&id)?;
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(bad_body(&rejection, VPN_BODY_SHAPE)),
+    };
+    let config = state.vpn.update(id, body).await?;
+    Ok(Json(VpnConfigResponse { config }).into_response())
+}
+
+/// `POST /vpn/{id}/connect`: marks the config autoconnect and starts its
+/// tunnel. 202 `{"config"}` (usually still `connecting`). Takes no body.
+async fn vpn_connect(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = vpn_id(&id)?;
+    let config = state.vpn.connect(id).await?;
+    Ok((StatusCode::ACCEPTED, Json(VpnConfigResponse { config })).into_response())
+}
+
+/// `POST /vpn/{id}/disconnect`: clears autoconnect and stops the tunnel.
+/// 200 `{"config"}`. Takes no body.
+async fn vpn_disconnect(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<VpnConfigResponse>, ApiError> {
+    let id = vpn_id(&id)?;
+    let config = state.vpn.disconnect(id).await?;
+    Ok(Json(VpnConfigResponse { config }))
+}
+
+/// `DELETE /vpn/{id}`: stops the tunnel and removes the config. 204.
+async fn vpn_delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = vpn_id(&id)?;
+    state.vpn.delete(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Generic hint for malformed `POST /wifi/{iface}/connect` bodies.
+const WIFI_CONNECT_SHAPE: &str =
+    "body must be JSON: {\"ssid\": string, \"password\": string | null}";
+
+/// Response for a rejected JSON body. Never echoes serde's message (it can
+/// quote parts of the body, e.g. passwords); `shape` is a fixed hint.
+fn bad_body(rejection: &JsonRejection, shape: &'static str) -> Response {
     let (status, message) = match rejection {
         JsonRejection::MissingJsonContentType(_) => (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "expected Content-Type: application/json",
         ),
-        // E.g. body too large (413) or unreadable.
+        JsonRejection::BytesRejection(r) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            (r.status(), "request body too large")
+        }
+        // Unreadable body.
         JsonRejection::BytesRejection(r) => (r.status(), "could not read request body"),
         // Syntax errors and wrong/missing fields.
-        _ => (
-            StatusCode::BAD_REQUEST,
-            "body must be JSON: {\"ssid\": string, \"password\": string | null}",
-        ),
+        _ => (StatusCode::BAD_REQUEST, shape),
     };
     (status, Json(json!({ "error": message }))).into_response()
 }

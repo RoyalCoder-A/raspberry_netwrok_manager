@@ -47,7 +47,12 @@ PrivateTmp=yes
 # Root uid is still needed for the BlueZ D-Bus policy and NetworkManager's
 # polkit rules (root may manage connections), but no capabilities are: all
 # Bluetooth/HCI access is done by bluetoothd, and all Wi-Fi changes by
-# NetworkManager, on our behalf over D-Bus. The server spawns no processes.
+# NetworkManager, on our behalf over D-Bus. The server spawns no processes:
+# OpenVPN tunnels are started by systemd itself over D-Bus
+# (org.freedesktop.systemd1, root only) as transient units
+# rpi-netmgr-vpn<id>.service. Those run outside this unit's sandbox, so none
+# of the restrictions below apply to them, and this file needs no change for
+# them. Their configs live in /var/lib/rpi-netmgr/vpn (VPN_DIR).
 CapabilityBoundingSet=
 AmbientCapabilities=
 # No /dev access needed: D-Bus is a socket under /run, bluetoothd owns HCI and

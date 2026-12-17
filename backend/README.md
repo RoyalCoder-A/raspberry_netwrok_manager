@@ -5,12 +5,13 @@ Rust backend for the Raspberry Pi Network Manager. A single binary, `rpi-netmgr-
 - **HTTP API** (axum) under `/api/v1`, listening on `BIND_ADDR`. Every route except `/health` needs a Bearer token (see [HTTP API](#http-api)).
 - **BLE IP discovery and Wi-Fi provisioning** (Linux only, via BlueZ/`bluer`): a GATT service that lets the mobile app find the Pi's private IPv4 address, HTTP port and API token, and manage its Wi-Fi interfaces when the Pi has no network. Before the app can use it, it must unlock the service with a fixed PIN.
 - **Wi-Fi management** through NetworkManager over the system D-Bus: status, scan and connect, per Wi-Fi interface (`wlan0`, a USB dongle `wlan1`, …), with automatic revert to the previous network when a switch fails. A Wi-Fi interface can also be **freed** (kept disconnected for later use, e.g. a hotspot) while the Pi stays connected over another interface (see [Freeing a Wi-Fi interface](#freeing-a-wi-fi-interface)).
+- **OpenVPN configs** (HTTP only): upload `.ovpn` files, then connect and disconnect each one independently, optionally through an HTTP proxy. Several tunnels can be up at once; none becomes the default gateway or changes DNS. Each tunnel runs as a transient systemd unit started over D-Bus (see [OpenVPN](#openvpn)).
 
 The BLE part runs as a background task next to the HTTP server. If Bluetooth is unavailable (no adapter, `bluetoothd` down), the error is logged and BLE retries every 30 s. The HTTP API keeps running.
 
 Workspace layout:
-- `crates/core` (`rpi-netmgr-core`): domain logic (IP selection, PIN guard, Wi-Fi service and validation, API token). No HTTP, D-Bus or BlueZ dependencies.
-- `crates/server` (`rpi-netmgr-server`): HTTP server, auth, config, the NetworkManager adapter (`net`) and the `ble` module (BlueZ parts Linux-only; the Wi-Fi command protocol in `ble/wifi_cmd.rs` is plain code that compiles everywhere).
+- `crates/core` (`rpi-netmgr-core`): domain logic (IP selection, PIN guard, Wi-Fi service and validation, API token, OpenVPN config sanitizing, storage and service). No HTTP, D-Bus or BlueZ dependencies.
+- `crates/server` (`rpi-netmgr-server`): HTTP server, auth, config, the NetworkManager and systemd adapters (`net`) and the `ble` module (BlueZ parts Linux-only; the Wi-Fi command protocol in `ble/wifi_cmd.rs` is plain code that compiles everywhere).
 - `deploy/rpi-netmgr.service`: systemd unit.
 - `deploy/build-arm64.sh`, `deploy/deploy.sh`, `deploy/pi-install.sh`, `deploy/pi-bootstrap.sh`: build on the dev machine and deploy to a Pi (see [Deploy to a Pi](#deploy-to-a-pi)).
 
@@ -29,6 +30,12 @@ Workspace layout:
   systemctl status bluetooth      # must be active (running)
   sudo rfkill unblock bluetooth   # if the adapter is soft-blocked
   ```
+- **OpenVPN** (only for the VPN feature):
+  ```sh
+  sudo apt install openvpn
+  ls -l /usr/sbin/openvpn      # must exist
+  ```
+  Only the binary is used; the package's own `openvpn@`/`openvpn-client@` units stay unused. Without it, `GET /vpn` reports `"openvpn_installed":false` and connecting fails with `503`; uploading, listing, editing and deleting configs still work. Tunnels are started by **systemd** (`org.freedesktop.systemd1` over the system D-Bus; root is allowed by default), so systemd must be the init system.
 - Build dependencies (only for a native Linux build; `deploy/build-arm64.sh` brings its own in Docker):
   ```sh
   sudo apt install build-essential pkg-config libdbus-1-dev
@@ -83,6 +90,7 @@ cargo build
 | `RUST_LOG` | `rpi_netmgr_server=debug,tower_http=info` | `tracing` env-filter directive, e.g. `info` or `rpi_netmgr_server=trace`. |
 | `API_TOKEN_FILE` | `/var/lib/rpi-netmgr/api-token` | HTTP API token file. Created on first start (64 hex chars from the OS RNG, mode `0600`, written atomically); reused afterwards; regenerated if its content is invalid. The systemd unit creates the directory with `StateDirectory=rpi-netmgr` (`StateDirectoryMode=0700`). |
 | `FREE_IFACES_FILE` | `/var/lib/rpi-netmgr/free-ifaces.json` | Persisted set of freed Wi-Fi interfaces, JSON `{"ifaces":["wlan0",…]}`. Written atomically (temp file `0600`, then rename; missing parent dirs created `0700`) on every free/unfree. Missing → nothing is free. Unreadable or corrupt → a warning is logged and nothing is free (the next free/unfree rewrites it). An empty value is a startup error. Lives in the same `StateDirectory` as the token, so it survives reboots, updates and rollbacks. |
+| `VPN_DIR` | `/var/lib/rpi-netmgr/vpn` | Stored OpenVPN configs (see [OpenVPN](#openvpn)): `index.json` plus one `<id>/` directory per config. Created `0700` on first upload; every file is written atomically with mode `0600`. Missing → no configs. Unreadable or corrupt index → a warning is logged and the store is empty. An empty value is a startup error. Inside the same `StateDirectory`, so it survives reboots, updates and rollbacks. |
 | `BLE_ENABLED` | `true` on Linux, `false` elsewhere | Enables BLE IP discovery. Accepts only `true`/`false`/`1`/`0` (any case). Any other value, including an empty string, is a startup error. If set to `true` on a non-Linux system, a warning is logged and BLE is skipped; `BLE_PIN` is then not required. |
 | `BLE_PIN` | *(none; required when BLE is enabled)* | App-level PIN, **6–16 ASCII digits**. Missing or invalid → the server refuses to start. It is never logged, and it is redacted in `Debug` output. |
 | `BLE_DEVICE_NAME` | the Pi's hostname, else `rpi-netmgr` | BLE local name in the advertisement. When unset, the hostname is read from `/proc/sys/kernel/hostname` (file read, no command) and sanitized: trimmed, only ASCII letters, digits, `-`, `_` and `.` kept, cut to **20 bytes**. If the hostname can't be read or nothing is left, `rpi-netmgr` is used. An explicit value is used as given; it must not be empty or whitespace-only (startup error). Keep it at 20 bytes or less so it fits in the scan response. |
@@ -123,12 +131,20 @@ The token is the content of `API_TOKEN_FILE` (default `/var/lib/rpi-netmgr/api-t
 | `POST /wifi/{iface}/connect` body `{"ssid":"…","password":"…"\|null}` | `202 {"operation":Operation}` (state `connecting`). If the interface is free, it is unfreed first. | 400 invalid SSID/password, 401, 404, 409 a connect (or a free/unfree) already runs on this interface, 503 |
 | `POST /wifi/{iface}/free` (no body) | `200 {"interface":Interface}` with `"free":true`. Idempotent. | 400 bad name, 401, 404 unknown or not Wi-Fi, 409 busy (`{"error":"busy: …"}`: a connect or free/unfree runs on it) or conflict (`{"error":"conflict: no other connected interface"}`), 500 the free set couldn't be saved, 503 |
 | `POST /wifi/{iface}/unfree` (no body) | `200 {"interface":Interface}` with `"free":false`. Idempotent (also for an interface that isn't free). | 400, 401, 404, 409 busy (a free/unfree runs on it), 500, 503 |
+| `GET /vpn` | `200 {"openvpn_installed":bool,"configs":[VpnConfig]}` (sorted by id) | 401 |
+| `POST /vpn` body `{"name","config","username"?,"password"?,"proxy"?:Proxy}` (max 512 KiB) | `201 {"config":VpnConfig,"ignored":[string]}` (stored disconnected) | 400 invalid name/config/credentials/proxy, 401, 409 duplicate name or 16 configs stored, 413 body too large, 500 |
+| `PATCH /vpn/{id}` body `{"name"?,"credentials"?:{"username","password"}\|null,"proxy"?:Proxy\|null}` | `200 {"config":VpnConfig}`. A running tunnel is restarted when credentials or proxy change. | 400, 401, 404, 409 busy or duplicate name, 500, 503 |
+| `POST /vpn/{id}/connect` (no body) | `202 {"config":VpnConfig}` (usually `connecting`; poll `GET /vpn`) | 401, 404, 409 busy, 500, 503 openvpn or systemd missing |
+| `POST /vpn/{id}/disconnect` (no body) | `200 {"config":VpnConfig}` | 401, 404, 409 busy, 500, 503 |
+| `DELETE /vpn/{id}` | `204` (tunnel stopped, files removed) | 401, 404, 409 busy, 500, 503 |
 
 Shapes:
 - **Interface:** `{"name":"wlan0","kind":"wifi"|"ethernet","state":"connected"|"connecting"|"disconnected"|"unavailable","ssid":str|null,"signal":0-100|null,"ipv4":"192.168.1.20"|null,"operation":Operation|null,"free":bool}` (`free` is always `false` for Ethernet)
 - **Network:** `{"ssid":"Home","signal":0-100,"secure":bool,"in_use":bool}`. Deduplicated by SSID (strongest kept), hidden networks dropped, sorted by signal (strongest first).
 - **Operation** (latest connect on that interface): `{"state":"connecting"|"succeeded"|"failed","ssid":"Home","error":null|"wrong_password"|"not_found"|"timeout"|"failed","reverted":bool}`
-- **Errors:** `{"error":"<message>"}` with the status codes above.
+- **VpnConfig:** `{"id":1-16,"name":"Home","device":"rvpn3","state":"disconnected"|"connecting"|"connected"|"failed","ipv4":"10.8.0.6"|null,"autoconnect":bool,"username":str|null,"proxy":{"host","port","username":str|null}|null}`. Never contains a password or the config text.
+- **Proxy** (request): `{"host":"proxy.lan","port":3128,"username"?:str,"password"?:str}`. Username and password are given together (Basic auth) or not at all.
+- **Errors:** `{"error":"<message>"}` with the status codes above. Busy errors start with `busy: `, conflicts with `conflict: `.
 
 Input rules (the same over BLE): interface name `^[a-zA-Z0-9_-]{1,15}$` and must be a Wi-Fi interface; SSID 1–32 bytes of UTF-8 without control characters; password `null` for open networks, else 8–63 printable ASCII characters or exactly 64 hex characters.
 
@@ -148,7 +164,58 @@ Passwords are never returned, logged or included in `Debug` output.
 
 If the client reaches the Pi through the interface it frees, the response may never arrive. The app then re-reads Info over BLE to get the Pi's new IP.
 
-**Accepted risk: plain HTTP on the LAN.** There is no TLS. The Bearer token and Wi-Fi passwords sent to `/connect` travel unencrypted over the local network, so anyone who can sniff that network can capture them. This is accepted for a home LAN. Use the BLE path (encrypted link) to send a password when the LAN isn't trusted.
+**Accepted risk: plain HTTP on the LAN.** There is no TLS. The Bearer token, Wi-Fi passwords sent to `/connect`, and uploaded VPN configs, credentials and proxy passwords travel unencrypted over the local network, so anyone who can sniff that network can capture them. This is accepted for a home LAN. Use the BLE path (encrypted link) to send a password when the LAN isn't trusted.
+
+### OpenVPN
+
+VPN management is HTTP-only (uploading a file over BLE is impractical). Each stored config gets an id 1–16 (the lowest free one), a tunnel device `rvpn<id>` and a systemd unit `rpi-netmgr-vpn<id>.service`.
+
+**Upload and sanitizing.** The `config` text must be UTF-8, at most 256 KiB, without NUL characters, and contain a `remote`. Names are 1–64 characters, without control characters or surrounding spaces, unique (case-insensitive). The config is checked line by line against an allow-list (client directives, inline `<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`, `<tls-crypt-v2>`, `<extra-certs>`, `<auth-user-pass>`):
+- **Dropped and reported** in `ignored` (e.g. `"line 7: redirect-gateway"`): scripts and DNS hooks (`up`, `down`, `script-security`, `plugin`, `dhcp-option`, `setenv`, …), `redirect-gateway`, `redirect-private`, `allow-pull-fqdn` (pushed routes must stay dotted quads), routes with a prefix of /1 or shorter (IPv6: shorter than /8), and directives the server sets itself (`dev`, `dev-type`, `auth-user-pass <file>`, `http-proxy*`, `auth-retry`, `pull-filter`).
+- **Rejected** with `400` (the message names only the line number and the directive): everything else, e.g. `config`, `log*`, `status`, `management*`, `tls-verify`, `askpass`, `dev tap`, `<connection>`, unknown directives, `ca`/`cert`/`key`/`tls-auth`/`tls-crypt` given as a file path (they must be inline), a `route` whose netmask isn't a strict, contiguous dotted quad (e.g. `255.0.255.0`, `0x0`), a `route-ipv6` that isn't a strict `addr/len` with a prefix of 0–128 (a bare IPv6 address, which OpenVPN would read as /128, is rejected too), and any directive line that, as re-written into `openvpn.conf`, is 255 bytes or longer or has more than 15 parameters (16 tokens including the directive), OpenVPN's own line limits.
+- A bare `auth-user-pass` (no inline block) needs `username` and `password` in the request. They are stored in `<id>/auth.txt` (`0600`) and never returned or logged.
+
+The Pi runs `<id>/openvpn.conf`: the sanitized lines plus a server-owned tail (`dev rvpn<id>`, `dev-type tun`, `script-security 1`, `auth-retry none`, the `pull-filter`s below, and `auth-user-pass`/`http-proxy` lines when set).
+
+**HTTP proxy.** Optional per config: OpenVPN reaches its server through `http-proxy <host> <port>`, with optional Basic auth (stored in `<id>/proxy-auth.txt`, `0600`). Host: a DNS name (`[A-Za-z0-9.-]`, ≤ 253 characters) or an IP literal; port 1–65535; username and password 1–256 characters without control characters. A proxy needs a TCP config: every `proto` and `remote … <proto>` must be TCP, else `400 "HTTP proxy needs a TCP config"`. A host so long that the generated `http-proxy` line would exceed OpenVPN's line limit gives `400 "proxy host is too long"`. On `PATCH`, a proxy object replaces the old one completely (send the password again whenever a username is set); `null` removes it.
+
+**Connect / disconnect / state.** `connect` sets `autoconnect` (persisted) and asks systemd to start `/usr/sbin/openvpn --suppress-timestamps --config <VPN_DIR>/<id>/openvpn.conf` as a transient unit (`Type=simple`); a failed unit is reset first. `disconnect` clears `autoconnect` and stops the unit (the server waits up to 10 s for it to go down). Unit names and paths are always server-generated. The state comes from the unit plus the device: `connected` = unit active and `rvpn<id>` has an IPv4; `connecting` = unit activating, or active without an IPv4 yet; `failed` = unit failed (e.g. wrong credentials, server unreachable); otherwise `disconnected`. Any number of configs can be connected at once.
+
+**Persistence.** At startup (bounded to 15 s together with the free-interface pass) and every 30 s, configs with `autoconnect` whose unit isn't running are started, and running units without `autoconnect` are stopped. **Failed units are left alone** (no restart loop on auth errors); connect again by hand. So tunnels come back after a reboot or a server restart. Debugging: `journalctl -u rpi-netmgr-vpn<id>` and `systemctl status rpi-netmgr-vpn<id>`.
+
+**Routing.** A tunnel never becomes the default gateway and never changes DNS. Only **subnet routes** (from the config or pushed by the server) are installed in the main table.
+- **Uploaded routes:** the prefix of a `route` comes from its netmask (none = /32 host route); routes with a prefix of /1 or shorter (the default route and the `def1` halves) are dropped and reported in `ignored`. Uploaded `route-ipv6` lines are still validated and kept; those shorter than /8 are dropped. Malformed netmasks and prefixes are rejected (see above). `redirect-gateway`, `redirect-private`, `dhcp-option` and `block-outside-dns` are dropped as well.
+- **Pushed options** are limited by these generated lines, in this exact order. OpenVPN checks a pushed line against them as a raw prefix (only leading whitespace skipped, **before** unescaping) and applies the **first** match; a line that matches none is accepted.
+  ```
+  pull-filter ignore "\""
+  pull-filter ignore "'"
+  pull-filter ignore "\\"
+  pull-filter accept "route-gateway "
+  pull-filter accept "route-metric "
+  pull-filter accept "route 1"
+  pull-filter accept "route 2"
+  pull-filter accept "route 3"
+  pull-filter accept "route 4"
+  pull-filter accept "route 5"
+  pull-filter accept "route 6"
+  pull-filter accept "route 7"
+  pull-filter accept "route 8"
+  pull-filter accept "route 9"
+  pull-filter ignore "r"
+  pull-filter ignore "d"
+  pull-filter ignore "b"
+  ```
+  So:
+  - The first character of a pushed line can't be disguised. A `\` or quote inside an option name (`r\edirect-gateway` parses as `redirect-gateway`) can change every character except the first, and a line starting with `"`, `'` or `\` is dropped. The filters therefore key on the first letter.
+  - Pushed IPv4 subnet routes are kept only when written plainly: `route`, exactly one space, and a network starting with `1`–`9`. An accept only matches the literal text, so an escaped variant (`rout\e 0.0.0.0 …`) never matches one. Pushed networks and netmasks must be dotted quads (`allow-pull-fqdn` is never allowed), so a kept route can't be a /0. `route-gateway` and `route-metric` are kept too.
+  - Every other pushed option starting with `r`, `d` or `b` is dropped, escaped or not. That covers `redirect-gateway`/`redirect-private`, other `route` lines (`route 0…`, extra spaces or tabs), **all pushed IPv6 routes** (`route-ipv6`), and DNS settings (`dhcp-option`, `dns`, `block-outside-dns`). Harmless ones such as `route-delay`, `register-dns`, `rcvbuf` and `block-ipv6` are dropped as well.
+  - The options a tunnel needs (`ifconfig`, `ifconfig-ipv6`, `topology`, `ping`, `ping-restart`, `peer-id`, `cipher`, `tun-mtu`, `auth-token`, …) start with other letters and pass unfiltered.
+
+Caveats:
+- **Accepted risk:** the VPN server is trusted not to push a single wide IPv4 route (/1–/7, e.g. `128.0.0.0 128.0.0.0` = `128.0.0.0/1`). OpenVPN's filters only match prefixes, so such a route passes and would take over that part of the address space in the main table.
+- Routes from two tunnels can overlap; the most recently connected one wins in the main table.
+- A tunnel that only gets an IPv6 address stays `connecting` (the state needs an IPv4).
+- Using the tunnels (hotspot, forwarding, NAT, policy routing) is up to later features via the `rvpn<id>` devices.
 
 ## BLE GATT contract
 
@@ -303,6 +370,26 @@ Use a client that reaches the Pi over `eth0` (or `wlan1`), not over `wlan0`.
 - [ ] **Refusal**: with `wlan0` the only connected interface (unplug Ethernet, disconnect `wlan1`; use BLE or a client on `wlan0`): HTTP free → `409 {"error":"conflict: no other connected interface"}`, BLE free → `{"op":"free","ok":false,"error":"conflict"}`, and `wlan0` stays connected. With `wlan1` connected but itself free, freeing `wlan0` is still refused. `POST /wifi/eth0/free` → `404`.
 - [ ] **Free the client's path**: from a phone on the same Wi-Fi as `wlan0` with `eth0` up, free `wlan0` in the app. The HTTP response may be lost; the app re-reads Info over BLE and continues on the `eth0` IP.
 
+### OpenVPN checklist
+
+Requires `sudo apt install openvpn` and at least one working `.ovpn` (ideally one TCP config, one UDP config and one that uses `auth-user-pass`). `T` = `-H "Authorization: Bearer <token>"`, base `http://<pi-ip>:8080/api/v1`.
+
+- [ ] **Not installed**: before installing openvpn, `GET /vpn` → `"openvpn_installed":false`; uploading works, `POST /vpn/{id}/connect` → `503`. After `sudo apt install openvpn`: `true`.
+- [ ] **Upload**: `POST /vpn` with `{"name":"Home","config":"<file content>"}` → `201`, state `disconnected`, `device` `rvpn1`. `sudo ls -lR /var/lib/rpi-netmgr/vpn` shows `drwx------` dirs and `-rw-------` files; `openvpn.conf` ends with the server-owned tail (`dev rvpn1`, `pull-filter ignore "\""`, …, `pull-filter ignore "b"`).
+- [ ] **Sanitizing**: a config with `redirect-gateway def1`, `dhcp-option DNS 1.1.1.1`, `up /tmp/x.sh` → `201` with those lines in `ignored` and absent from `openvpn.conf`. A config with `management 0.0.0.0 7505` or `ca /etc/ca.crt` → `400` naming only the line and directive. A config without `remote` → `400`.
+- [ ] **Limits**: a second upload with the same name (any case) → `409 conflict: …`; a 17th config → `409`; a body over 512 KiB → `413`; malformed JSON → `400` with a generic message.
+- [ ] **Credentials**: a config with a bare `auth-user-pass` without `username`/`password` → `400`; with them → `201` and `"username"` set. `auth.txt` is `0600`; no response and no `journalctl -u rpi-netmgr` line contains the password.
+- [ ] **Connect**: `POST /vpn/1/connect` → `202`; `GET /vpn` goes `connecting` → `connected` with an `ipv4`. `ip addr show rvpn1` has that IP; `systemctl status rpi-netmgr-vpn1` is active; `ps` shows `/usr/sbin/openvpn --suppress-timestamps --config /var/lib/rpi-netmgr/vpn/1/openvpn.conf`.
+- [ ] **No default route, no DNS**: with a test server whose config pushes `redirect-gateway def1` and `dhcp-option DNS 1.1.1.1` (plain), then again with escaped variants such as `push "r\\edirect-gateway def1"` (the client receives `r\edirect-gateway def1`): while connected, `ip route show default` still shows only the Pi's original default route (no `0.0.0.0/1` or `128.0.0.0/1` via `rvpn1` in `ip route`), `ip -6 route show default` is unchanged, `ip route` only has the pushed plain subnet routes via `rvpn1`, no pushed `route-ipv6` appears in `ip -6 route`, and `/etc/resolv.conf` (or `resolvectl status`) is unchanged.
+- [ ] **Several at once**: connect a second config; both are `connected` with their own `rvpnN`; the Pi stays reachable on its LAN IP.
+- [ ] **Disconnect**: `POST /vpn/1/disconnect` → `200`, `disconnected`; `rvpn1` is gone and `systemctl status rpi-netmgr-vpn1` reports the unit as not loaded or inactive (not failed).
+- [ ] **Failed**: a config with wrong credentials (or an unreachable server that makes openvpn exit) shows `failed` and is **not** restarted by the 30 s reconciler; connecting again retries.
+- [ ] **HTTP proxy**: on a TCP config, `PATCH /vpn/1` with `{"proxy":{"host":"<proxy>","port":3128}}` → `200`; if connected, the tunnel restarts and connects through the proxy (proxy access log). With Basic auth (`username`/`password`) it also works and `proxy-auth.txt` is `0600`. On a UDP config → `400 HTTP proxy needs a TCP config`. `{"proxy":null}` removes it.
+- [ ] **Edit**: `PATCH` with only `{"name":"Office"}` keeps credentials and proxy; `{"credentials":null}` removes them (and is `400` if the config needs them).
+- [ ] **Reboot**: with one config connected and one disconnected, `sudo reboot`. Afterwards the first is `connected` again and the second stays down. `sudo systemctl restart rpi-netmgr` doesn't drop the running tunnels.
+- [ ] **Delete**: `DELETE /vpn/1` on a connected config → `204`; the unit is stopped, `/var/lib/rpi-netmgr/vpn/1` is gone, and the next upload reuses id 1. `DELETE /vpn/0`, `/vpn/17` and `/vpn/abc` → `404`.
+- [ ] **Busy**: requests on the same config that overlap (e.g. a `DELETE /vpn/1` sent while a `PATCH` restart of config 1 is still running) → the later one gets `409 busy: …`; requests on different configs never block each other.
+
 ## Deploy to a Pi
 
 The binary is built on the dev machine (the "source") and copied to the Pi over SSH. The Pi never compiles anything. Agents can do the whole flow with the `deploy-pi` skill (`.opencode/skills/deploy-pi/SKILL.md`).
@@ -419,6 +506,6 @@ journalctl -u rpi-netmgr -f
 
 The unit starts after `bluetooth.service` and `network-online.target`, and pulls in `bluetooth.service` with `Wants=` (not `Requires=`). Stopping or restarting bluetooth therefore doesn't stop the server: the HTTP API keeps running and the BLE task reconnects within about 30 s. The unit restarts on failure. The PIN lives only in `/etc/rpi-netmgr.env`.
 
-The unit sets `StateDirectory=rpi-netmgr` and `StateDirectoryMode=0700`, so systemd creates `/var/lib/rpi-netmgr` (root, `0700`) before start; the API token file and the free-interfaces file (both `0600`) live there and survive updates and rollbacks. When running the binary by hand, create the directory yourself or point `API_TOKEN_FILE` and `FREE_IFACES_FILE` somewhere writable.
+The unit sets `StateDirectory=rpi-netmgr` and `StateDirectoryMode=0700`, so systemd creates `/var/lib/rpi-netmgr` (root, `0700`) before start; the API token file, the free-interfaces file (both `0600`) and the VPN configs (`vpn/`, `0700`) live there and survive updates and rollbacks. When running the binary by hand, create the directory yourself or point `API_TOKEN_FILE`, `FREE_IFACES_FILE` and `VPN_DIR` somewhere writable.
 
-Hardening (see comments in the file): the service runs as root, because the BlueZ D-Bus policy needs it. It has **no capabilities** (`CapabilityBoundingSet=` and `AmbientCapabilities=` are empty), plus `PrivateDevices`, `MemoryDenyWriteExecute`, `ProtectSystem=full` and others. D-Bus and network access still work. Wi-Fi changes go through NetworkManager over D-Bus (NetworkManager does the privileged work, and its polkit policy allows root), so no extra capability is needed.
+Hardening (see comments in the file): the service runs as root, because the BlueZ D-Bus policy needs it. It has **no capabilities** (`CapabilityBoundingSet=` and `AmbientCapabilities=` are empty), plus `PrivateDevices`, `MemoryDenyWriteExecute`, `ProtectSystem=full` and others. D-Bus and network access still work. Wi-Fi changes go through NetworkManager over D-Bus (NetworkManager does the privileged work, and its polkit policy allows root), so no extra capability is needed. OpenVPN tunnels are transient units started by systemd over D-Bus: they run outside this unit's sandbox (openvpn needs `CAP_NET_ADMIN` and `/dev/net/tun`), so the unit file needs no change for them.

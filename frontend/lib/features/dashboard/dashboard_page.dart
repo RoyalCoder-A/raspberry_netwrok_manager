@@ -6,6 +6,8 @@ import '../../design_system/design_system.dart';
 import '../../models/network.dart';
 import '../../models/pi.dart';
 import '../../net/phone_wifi.dart';
+import '../vpn/vpn_controller.dart';
+import '../vpn/vpn_section.dart';
 import '../wifi/network_picker_page.dart';
 import 'dashboard_controller.dart';
 import 'free_dialog.dart';
@@ -62,6 +64,12 @@ class _DashboardPageState extends State<DashboardPage> {
     apiClientFactory: widget.apiClientFactory,
   );
 
+  /// VPN configs, over the dashboard's HTTP client (none over BLE).
+  late final VpnController _vpn = VpnController(
+    client: () => _controller.apiClient,
+    refreshToken: _controller.refreshApiToken,
+  );
+
   bool _pinOpen = false;
   bool _pickerOpen = false;
 
@@ -75,6 +83,7 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   void dispose() {
     _controller.removeListener(_onChanged);
+    _vpn.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -82,6 +91,9 @@ class _DashboardPageState extends State<DashboardPage> {
   void _onChanged() {
     if (!mounted) return;
     final c = _controller;
+    // Loads VPNs once the HTTP client is there (or a new one), drops them
+    // when the dashboard falls back to BLE.
+    _vpn.sync();
     if (c.phase == DashboardPhase.needsPin) {
       // Not over the picker: the dialog's Cancel would pop the picker
       // instead of the dashboard. Asked once the picker closes.
@@ -152,6 +164,12 @@ class _DashboardPageState extends State<DashboardPage> {
     _showError(await _controller.unfree(iface));
   }
 
+  /// Reloads the dashboard and, over HTTP, the VPNs.
+  Future<void> _refresh() async {
+    await _controller.refresh();
+    if (mounted) await _vpn.load();
+  }
+
   void _showError(String? error) {
     if (error == null || !mounted) return;
     ScaffoldMessenger.of(context)
@@ -179,14 +197,14 @@ class _DashboardPageState extends State<DashboardPage> {
               actions: [
                 IconButton(
                   tooltip: 'Reload',
-                  onPressed: c.refreshing ? null : c.refresh,
+                  onPressed: c.refreshing ? null : _refresh,
                   icon: const Icon(Icons.refresh_sharp),
                 ),
                 const SizedBox(width: KeelSpace.s1),
               ],
             ),
             body: RefreshIndicator(
-              onRefresh: c.refresh,
+              onRefresh: _refresh,
               child: ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 children: [
@@ -195,6 +213,8 @@ class _DashboardPageState extends State<DashboardPage> {
                   if (status != null && c.phase != DashboardPhase.failed) ...[
                     // Nothing to list while NetworkManager is down.
                     if (!c.networkManagerDown) ..._interfaces(status),
+                    // VPNs don't need NetworkManager.
+                    VpnSection(controller: _vpn),
                   ] else if (c.phase != DashboardPhase.failed)
                     _Waiting(phase: c.phase),
                   const SizedBox(height: KeelSpace.s8),

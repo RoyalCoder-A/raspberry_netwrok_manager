@@ -9,7 +9,12 @@ mod state;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
-use rpi_netmgr_core::{free::FreeStore, token::ApiToken, wifi::WifiService};
+use rpi_netmgr_core::{
+    free::FreeStore,
+    token::ApiToken,
+    vpn::{VpnService, VpnStore},
+    wifi::WifiService,
+};
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle, time::MissedTickBehavior};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -17,7 +22,7 @@ use crate::{config::Config, state::AppState};
 
 /// How long to wait for background tasks to stop after the HTTP server.
 const TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-/// How often freed interfaces are re-applied.
+/// How often freed interfaces and VPN desired states are re-applied.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bound for the reconcile before the server starts listening.
 const STARTUP_RECONCILE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,17 +41,25 @@ async fn main() -> anyhow::Result<()> {
     let token = Arc::new(load_token(&config).await?);
     let free_store = load_free_store(&config).await?;
     let wifi = Arc::new(WifiService::new(net::backend()).with_free_store(free_store));
+    let vpn_store = load_vpn_store(&config).await?;
+    let vpn = Arc::new(VpnService::new(net::vpn_backend(), vpn_store));
 
-    // Re-apply freed interfaces once before serving (autoconnect is
-    // runtime-only in NetworkManager, so it was reset by a reboot).
-    reconcile_free(&wifi, STARTUP_RECONCILE_TIMEOUT).await;
+    // Re-apply freed interfaces (autoconnect is runtime-only in
+    // NetworkManager, so it was reset by a reboot) and bring up the VPN
+    // tunnels marked autoconnect, once before serving. Both run concurrently
+    // and are bounded by the same timeout.
+    tokio::join!(
+        reconcile_free(&wifi, STARTUP_RECONCILE_TIMEOUT),
+        reconcile_vpn(&vpn, STARTUP_RECONCILE_TIMEOUT),
+    );
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let reconcile_task = spawn_reconciler(Arc::clone(&wifi), stop_rx.clone());
+    let reconcile_task = spawn_reconciler(Arc::clone(&wifi), Arc::clone(&vpn), stop_rx.clone());
     let ble_task = spawn_ble(&config, Arc::clone(&wifi), Arc::clone(&token), stop_rx);
 
     let state = AppState {
         wifi,
+        vpn,
         token,
         bind_addr: config.bind_addr,
         ble_iface: config.ble.as_ref().and_then(|b| b.iface.clone()),
@@ -72,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .is_err()
     {
-        tracing::warn!("free-interface reconciler did not stop in time");
+        tracing::warn!("reconciler did not stop in time");
     }
 
     served?;
@@ -111,6 +124,25 @@ async fn load_free_store(config: &Config) -> anyhow::Result<FreeStore> {
     Ok(store)
 }
 
+/// Loads the stored VPN configs from `VPN_DIR`. A missing index is an empty
+/// store; an unreadable or corrupt one is logged and treated as empty, so
+/// this only fails if the blocking task itself fails.
+async fn load_vpn_store(config: &Config) -> anyhow::Result<VpnStore> {
+    let dir = config.vpn_dir.clone();
+    let (store, warning) = tokio::task::spawn_blocking(move || VpnStore::load(dir))
+        .await
+        .context("VPN store task failed")?;
+    if let Some(warning) = warning {
+        tracing::warn!("VPN configs: {warning}");
+    }
+    tracing::info!(
+        configs = store.len(),
+        "VPN configs loaded from {}",
+        store.dir().display()
+    );
+    Ok(store)
+}
+
 /// Runs one [`WifiService::reconcile_free`], bounded by `limit`. Failures
 /// are only logged.
 async fn reconcile_free(wifi: &WifiService, limit: Duration) {
@@ -121,10 +153,27 @@ async fn reconcile_free(wifi: &WifiService, limit: Duration) {
     }
 }
 
-/// Re-applies the freed interfaces every [`RECONCILE_INTERVAL`] (covers a
+/// Runs one [`VpnService::reconcile`], bounded by `limit`. Failures are only
+/// logged. On timeout the reconcile is dropped (its per-config busy marks
+/// are released) and the next round picks up the rest.
+async fn reconcile_vpn(vpn: &VpnService, limit: Duration) {
+    match tokio::time::timeout(limit, vpn.reconcile()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "re-applying VPN states failed"),
+        Err(_) => tracing::warn!("re-applying VPN states timed out"),
+    }
+}
+
+/// Every [`RECONCILE_INTERVAL`], re-applies the freed interfaces (covers a
 /// replugged dongle, a NetworkManager restart or autoconnect being turned
-/// back on elsewhere) until `stop` turns `true` or its sender is dropped.
-fn spawn_reconciler(wifi: Arc<WifiService>, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
+/// back on elsewhere) and the VPN desired states (restarts tunnels that
+/// exited cleanly, stops stray ones), until `stop` turns `true` or its
+/// sender is dropped.
+fn spawn_reconciler(
+    wifi: Arc<WifiService>,
+    vpn: Arc<VpnService>,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval_at(
             tokio::time::Instant::now() + RECONCILE_INTERVAL,
@@ -145,11 +194,16 @@ fn spawn_reconciler(wifi: Arc<WifiService>, mut stop: watch::Receiver<bool>) -> 
                 }
             }
             tokio::select! {
-                _ = reconcile_free(&wifi, RECONCILE_INTERVAL) => {}
+                _ = async {
+                    tokio::join!(
+                        reconcile_free(&wifi, RECONCILE_INTERVAL),
+                        reconcile_vpn(&vpn, RECONCILE_INTERVAL),
+                    )
+                } => {}
                 _ = stop.wait_for(|stopped| *stopped) => break,
             }
         }
-        tracing::debug!("free-interface reconciler stopped");
+        tracing::debug!("reconciler stopped");
     })
 }
 

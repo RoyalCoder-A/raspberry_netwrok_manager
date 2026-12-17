@@ -255,6 +255,16 @@ class DashboardController extends ChangeNotifier {
     return bleTransport;
   }
 
+  /// The Pi's HTTP client while [phase] is online, else null (managed over
+  /// BLE, or not loaded). The instance changes when the token or IP does,
+  /// so callers read it for every request.
+  PiApiClient? get apiClient =>
+      _phase == DashboardPhase.online ? _client : null;
+
+  /// After a 401 from [apiClient]: re-reads the API token over BLE and
+  /// replaces the client. True when that worked (retry once).
+  Future<bool> refreshApiToken() => _tryRefreshToken();
+
   /// BLE, when [transport] is HTTP (the Pi may move to a network the phone
   /// can't reach).
   WifiTransport? get fallbackTransport =>

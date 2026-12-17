@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/network.dart';
+import '../models/vpn.dart';
 
 enum PiApiErrorKind {
   /// 401: missing or wrong API token.
@@ -77,6 +78,26 @@ abstract class PiApiClient {
   /// updated interface. Idempotent.
   Future<NetInterface> unfree(String iface);
 
+  /// `GET /vpn`: every stored OpenVPN config with its live state.
+  Future<VpnList> listVpn();
+
+  /// `POST /vpn`: uploads a config. Returns it with the directives the Pi
+  /// dropped. Throws [PiApiErrorKind.invalid] for a rejected config and a
+  /// 409 kind for too many configs or a duplicate name.
+  Future<VpnCreated> createVpn(VpnCreate request);
+
+  /// `PATCH /vpn/{id}`: renames or changes credentials / proxy.
+  Future<VpnConfig> updateVpn(int id, VpnUpdate update);
+
+  /// `POST /vpn/{id}/connect` (202): keeps the tunnel up.
+  Future<VpnConfig> connectVpn(int id);
+
+  /// `POST /vpn/{id}/disconnect`: keeps the tunnel down.
+  Future<VpnConfig> disconnectVpn(int id);
+
+  /// `DELETE /vpn/{id}` (204, no body).
+  Future<void> deleteVpn(int id);
+
   /// Releases the underlying HTTP client.
   void close();
 }
@@ -89,6 +110,8 @@ class HttpPiApiClient implements PiApiClient {
     required this._token,
     this.timeout = const Duration(seconds: 5),
     this.scanTimeout = const Duration(seconds: 15),
+    this.vpnActionTimeout = const Duration(seconds: 15),
+    this.vpnUploadTimeout = const Duration(seconds: 30),
   });
 
   final String host;
@@ -100,6 +123,13 @@ class HttpPiApiClient implements PiApiClient {
   /// Timeout for [scan]: the Pi waits for a fresh Wi-Fi scan (up to ~5 s on
   /// the server, longer on slow dongles) before answering.
   final Duration scanTimeout;
+
+  /// Timeout for [updateVpn], [connectVpn], [disconnectVpn] and [deleteVpn]:
+  /// the Pi starts, stops or restarts a systemd unit before answering.
+  final Duration vpnActionTimeout;
+
+  /// Timeout for [createVpn] (up to 512 KiB body, sanitizing, disk writes).
+  final Duration vpnUploadTimeout;
   final String _token;
   final http.Client _client = http.Client();
 
@@ -174,6 +204,62 @@ class HttpPiApiClient implements PiApiClient {
     NetInterface.fromWrappedJson,
   );
 
+  Map<String, String> get _jsonHeaders => {
+    ..._authHeaders,
+    'Content-Type': 'application/json',
+  };
+
+  @override
+  Future<VpnList> listVpn() => _send(
+    () => _client.get(_uri(['vpn']), headers: _authHeaders),
+    VpnList.fromJson,
+  );
+
+  @override
+  Future<VpnCreated> createVpn(VpnCreate request) => _send(
+    () => _client.post(
+      _uri(['vpn']),
+      headers: _jsonHeaders,
+      body: jsonEncode(request.toJson()),
+    ),
+    VpnCreated.fromJson,
+    timeout: vpnUploadTimeout,
+  );
+
+  @override
+  Future<VpnConfig> updateVpn(int id, VpnUpdate update) => _send(
+    () => _client.patch(
+      _uri(['vpn', '$id']),
+      headers: _jsonHeaders,
+      body: jsonEncode(update.toJson()),
+    ),
+    VpnConfig.fromWrappedJson,
+    timeout: vpnActionTimeout,
+  );
+
+  @override
+  Future<VpnConfig> connectVpn(int id) => _vpnAction(id, 'connect');
+
+  @override
+  Future<VpnConfig> disconnectVpn(int id) => _vpnAction(id, 'disconnect');
+
+  Future<VpnConfig> _vpnAction(int id, String action) => _send(
+    () => _client.post(
+      _uri(['vpn', '$id', action]),
+      headers: _jsonHeaders,
+      body: '{}',
+    ),
+    VpnConfig.fromWrappedJson,
+    timeout: vpnActionTimeout,
+  );
+
+  @override
+  Future<void> deleteVpn(int id) => _send(
+    () => _client.delete(_uri(['vpn', '$id']), headers: _authHeaders),
+    (_) {},
+    timeout: vpnActionTimeout,
+  );
+
   @override
   void close() {
     _client.close();
@@ -210,7 +296,11 @@ class HttpPiApiClient implements PiApiClient {
     }
 
     try {
-      return parse(jsonDecode(utf8.decode(res.bodyBytes)));
+      // 204 (DELETE) has no body: parse gets null and decides.
+      final body = res.bodyBytes;
+      return parse(
+        code == 204 || body.isEmpty ? null : jsonDecode(utf8.decode(body)),
+      );
     } on FormatException catch (e) {
       debugPrint('PiApiClient: malformed response: ${e.message}');
       throw PiApiException(
