@@ -76,7 +76,7 @@ cargo test
 | `RUST_LOG` | `rpi_netmgr_server=debug,tower_http=info` | `tracing` env-filter directive, e.g. `info` or `rpi_netmgr_server=trace`. |
 | `BLE_ENABLED` | `true` on Linux, `false` elsewhere | Enables BLE IP discovery. Accepts only `true`/`false`/`1`/`0` (any case). Any other value, including an empty string, is a startup error. If set to `true` on a non-Linux system, a warning is logged and BLE is skipped; `BLE_PIN` is then not required. |
 | `BLE_PIN` | *(none; required when BLE is enabled)* | App-level PIN, **6–16 ASCII digits**. Missing or invalid → the server refuses to start. It is never logged, and it is redacted in `Debug` output. |
-| `BLE_DEVICE_NAME` | `rpi-netmgr` | BLE local name in the advertisement. Must not be empty or whitespace-only (startup error). |
+| `BLE_DEVICE_NAME` | the Pi's hostname, else `rpi-netmgr` | BLE local name in the advertisement. When unset, the hostname is read from `/proc/sys/kernel/hostname` (file read, no command) and sanitized: trimmed, only ASCII letters, digits, `-`, `_` and `.` kept, cut to **20 bytes**. If the hostname can't be read or nothing is left, `rpi-netmgr` is used. An explicit value is used as given; it must not be empty or whitespace-only (startup error). Keep it at 20 bytes or less so it fits in the scan response. |
 | `BLE_IFACE` | *(unset)* | Preferred network interface (e.g. `wlan0`). When set, **only** this interface is considered for the reported IP. An empty value counts as unset. |
 
 `BLE_PIN`, `BLE_DEVICE_NAME` and `BLE_IFACE` are only read and checked when BLE is actually enabled on Linux.
@@ -98,7 +98,9 @@ The value is re-computed every 5 s. When it changes, connected subscribers get a
 
 ## BLE GATT contract
 
-The service UUID is also included in the advertisement, with local name `BLE_DEVICE_NAME`.
+The service UUID is also included in the advertisement, with local name `BLE_DEVICE_NAME` (by default the sanitized hostname, so several Pis can be told apart).
+
+A 128-bit UUID plus flags leaves only about 8 bytes for the name in the advertising packet. BlueZ puts a longer local name in the **scan response**, which phones receive with active scanning (the default on Android and iOS). The derived name is capped at 20 bytes so it fits there. This still needs checking on real hardware with nRF Connect (see the checklist below).
 
 | Characteristic | UUID | Props | Behavior |
 |---|---|---|---|
@@ -114,7 +116,7 @@ Payload details:
 
 ### Client flow (for the mobile app)
 
-1. **Scan** for devices advertising the service UUID `a31e6862-9a2c-4234-b5bc-523417029d07`. The local name defaults to `rpi-netmgr`.
+1. **Scan** for devices advertising the service UUID `a31e6862-9a2c-4234-b5bc-523417029d07`. The local name is the Pi's sanitized hostname (≤ 20 bytes), `rpi-netmgr` if the hostname is unusable, or `BLE_DEVICE_NAME` when set. Filter by the service UUID, not by the name.
 2. **Connect** and discover services.
 3. **Bond.** Accept the system pairing prompt (Just Works). On most platforms the first encrypted write triggers it automatically.
 4. **Write the PIN** as UTF-8 bytes to **Auth** (`c995da7b-…`). A `NotAuthorized` error means the PIN is wrong or the device is locked out.
@@ -139,7 +141,7 @@ Just Works bonding encrypts the link but has no MITM protection. The PIN keeps o
 Requires a Pi with the server running and the nRF Connect app (Android or iOS).
 
 - [ ] `journalctl -u rpi-netmgr -f` (or the foreground output) shows the BLE service registered and no PIN in the logs.
-- [ ] In nRF Connect, **Scan**: a device named `rpi-netmgr` (or your `BLE_DEVICE_NAME`) appears, advertising service `a31e6862-9a2c-4234-b5bc-523417029d07`.
+- [ ] In nRF Connect, **Scan**: a device named after the Pi's hostname (or your `BLE_DEVICE_NAME`; `rpi-netmgr` if the hostname is unusable) appears, advertising service `a31e6862-9a2c-4234-b5bc-523417029d07`. Check that the full name shows (it comes from the scan response when it doesn't fit in the advertising packet). With a hostname longer than 20 characters, the name is cut to the first 20 allowed characters.
 - [ ] **Connect**: the service shows the Auth, Info and Changed characteristics with the UUIDs and properties from the table above.
 - [ ] **Read Info before auth**: the phone pairs (accept the prompt), then the read fails with an authorization error.
 - [ ] **Write a wrong PIN** to Auth (UTF-8 text): the write fails.
@@ -250,7 +252,8 @@ BIND_ADDR=0.0.0.0:8080
 RUST_LOG=info
 BLE_ENABLED=true
 BLE_PIN=<6-16 digits>
-BLE_DEVICE_NAME=rpi-netmgr
+# Unset → the Pi's hostname (sanitized, max 20 bytes). Set to override:
+# BLE_DEVICE_NAME=garage-pi
 # BLE_IFACE=wlan0
 ```
 

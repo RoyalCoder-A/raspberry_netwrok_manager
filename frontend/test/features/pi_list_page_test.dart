@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:raspberry_network_manager/ble/presence_scanner.dart';
@@ -12,18 +14,28 @@ import 'fakes.dart';
 
 void main() {
   late FakePresenceScanner scanner;
+  late FakePiDiscovery discovery;
+  late FakePiRepository repo;
 
-  setUp(() => scanner = FakePresenceScanner());
+  setUp(() {
+    scanner = FakePresenceScanner();
+    discovery = FakePiDiscovery();
+  });
 
   Future<void> pumpPage(
     WidgetTester tester, {
     List<Pi> pis = const [piA, piB],
     ThemeData? theme,
   }) async {
+    repo = FakePiRepository(pis);
     await tester.pumpWidget(
       MaterialApp(
         theme: theme ?? KeelTheme.light,
-        home: PiListPage(repository: FakePiRepository(pis), scanner: scanner),
+        home: PiListPage(
+          repository: repo,
+          scanner: scanner,
+          discovery: discovery,
+        ),
       ),
     );
     await tester.pump(); // repository load
@@ -118,7 +130,7 @@ void main() {
       await tester.tap(fab);
       await tester.pumpAndSettle();
       expect(find.byType(AddPiPage), findsOneWidget);
-      expect(find.text('Coming soon'), findsOneWidget);
+      expect(discovery.calls, 1);
     });
 
     testWidgets('with no Pis, the empty state button opens AddPiPage', (
@@ -134,6 +146,125 @@ void main() {
       await tester.tap(button);
       await tester.pumpAndSettle();
       expect(find.byType(AddPiPage), findsOneWidget);
+      expect(discovery.calls, 1);
+    });
+
+    testWidgets('adding a Pi returns to the list, which reloads and rescans', (
+      tester,
+    ) async {
+      await pumpPage(tester);
+      scanner.completeLast(const PresenceSeen({}));
+      await tester.pumpAndSettle();
+      expect(scanner.calls, 1);
+
+      await tester.tap(find.byType(FloatingActionButton));
+      await tester.pumpAndSettle();
+      discovery.emit([nearA, nearC]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('pi-attic'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(AddPiPage), findsNothing);
+      expect(discovery.cancelled, [0]);
+      expect(repo.pis.last.name, 'pi-attic');
+      expect(find.text('SAVED · 3'), findsOneWidget);
+      expect(find.text('pi-attic'), findsOneWidget);
+      expect(scanner.calls, 2);
+
+      scanner.completeLast(const PresenceSeen({'CC:00'}));
+      await tester.pumpAndSettle();
+      expect(statusOfRow('pi-attic', 'Available'), findsOneWidget);
+    });
+
+    testWidgets('leaving Add Pi rescans once discovery has fully stopped', (
+      tester,
+    ) async {
+      await pumpPage(tester);
+      scanner.completeLast(const PresenceSeen({'AA:00'}));
+      await tester.pumpAndSettle();
+      discovery.stopGate = Completer<void>();
+
+      await tester.tap(find.byType(FloatingActionButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.byType(AddPiPage), findsNothing);
+      expect(discovery.cancelled, [0]);
+      // The discovery's stopScan hasn't finished: no presence scan yet.
+      expect(scanner.calls, 1);
+
+      discovery.stopGate!.complete();
+      await tester.pump();
+      expect(scanner.calls, 2);
+      expect(find.text('SAVED · 2'), findsOneWidget);
+      scanner.completeLast(const PresenceSeen({'BB:00'}));
+      await tester.pumpAndSettle();
+      expect(statusOfRow('pi-garage', 'Available'), findsOneWidget);
+      expect(statusOfRow('pi-gateway', 'Not in range'), findsOneWidget);
+    });
+
+    testWidgets('R2 back while Add Pi is closing still shows the new Pi', (
+      tester,
+    ) async {
+      await pumpPage(tester);
+      scanner.completeLast(const PresenceSeen({}));
+      await tester.pumpAndSettle();
+      discovery.stopGate = Completer<void>();
+
+      await tester.tap(find.byType(FloatingActionButton));
+      await tester.pumpAndSettle();
+      discovery.emit([nearC]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('pi-attic'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(repo.pis, hasLength(3));
+
+      // System back and the AppBar back button while the scan is stopping.
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.byType(AddPiPage), findsOneWidget);
+      expect(scanner.calls, 1);
+
+      discovery.stopGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AddPiPage), findsNothing);
+      expect(find.text('SAVED · 3'), findsOneWidget);
+      expect(find.text('pi-attic'), findsOneWidget);
+      expect(scanner.calls, 2);
+    });
+
+    testWidgets('after a save, discovery stops before the list rescans', (
+      tester,
+    ) async {
+      await pumpPage(tester);
+      scanner.completeLast(const PresenceSeen({}));
+      await tester.pumpAndSettle();
+      discovery.stopGate = Completer<void>();
+
+      await tester.tap(find.byType(FloatingActionButton));
+      await tester.pumpAndSettle();
+      discovery.emit([nearC]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('pi-attic'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(repo.pis, hasLength(3));
+      expect(discovery.cancelled, [0]);
+      expect(scanner.calls, 1);
+
+      discovery.stopGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AddPiPage), findsNothing);
+      expect(scanner.calls, 2);
+      expect(find.text('SAVED · 3'), findsOneWidget);
     });
   });
 

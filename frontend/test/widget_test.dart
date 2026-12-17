@@ -11,7 +11,11 @@ void main() {
   testWidgets('App starts on the Pi list with the Keel theme', (tester) async {
     final scanner = FakePresenceScanner();
     await tester.pumpWidget(
-      App(repository: FakePiRepository([piA]), scanner: scanner),
+      App(
+        repository: FakePiRepository([piA]),
+        scanner: scanner,
+        discovery: FakePiDiscovery(),
+      ),
     );
     await tester.pump();
     await tester.pump();

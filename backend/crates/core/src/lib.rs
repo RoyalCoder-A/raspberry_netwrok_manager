@@ -3,6 +3,7 @@
 //! This crate has no HTTP or framework dependencies, so it can be tested and
 //! reused on its own (for example by a future CLI).
 
+pub mod device_name;
 pub mod discovery;
 pub mod pin;
 

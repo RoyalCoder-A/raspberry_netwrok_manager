@@ -1,10 +1,14 @@
-use std::{env, fmt, net::SocketAddr};
+use std::{env, fmt, fs, net::SocketAddr};
 
 use anyhow::{Context, anyhow, bail};
-use rpi_netmgr_core::pin::PinGuard;
+use rpi_netmgr_core::{device_name::advertised_name, pin::PinGuard};
 
-/// Default BLE local name in the advertisement.
+/// Fallback BLE local name, used when `BLE_DEVICE_NAME` is unset and the
+/// hostname can't be read or has no usable characters.
 pub const DEFAULT_BLE_DEVICE_NAME: &str = "rpi-netmgr";
+
+/// Kernel hostname file (Linux). Read directly; no process is spawned.
+const HOSTNAME_PATH: &str = "/proc/sys/kernel/hostname";
 
 /// Whether BLE support is compiled into this binary.
 pub const BLE_SUPPORTED: bool = cfg!(target_os = "linux");
@@ -27,7 +31,8 @@ pub struct Config {
 pub struct BleConfig {
     /// `BLE_PIN`, validated (6–16 ASCII digits). Redacted in `Debug`.
     pub pin: BlePin,
-    /// `BLE_DEVICE_NAME`, default [`DEFAULT_BLE_DEVICE_NAME`].
+    /// `BLE_DEVICE_NAME`. Default: the sanitized hostname (see
+    /// [`advertised_name`]), or [`DEFAULT_BLE_DEVICE_NAME`] if that is unusable.
     pub device_name: String,
     /// `BLE_IFACE`, optional preferred network interface.
     pub iface: Option<String>,
@@ -60,13 +65,16 @@ impl fmt::Debug for BlePin {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::from_lookup(|key| env::var(key).ok(), BLE_SUPPORTED)
+        Self::from_lookup(|key| env::var(key).ok(), read_hostname, BLE_SUPPORTED)
     }
 
-    /// Parses the config from `lookup` (env-var name → value). `ble_supported`
-    /// is whether this platform can run BLE; it sets the `BLE_ENABLED` default.
+    /// Parses the config from `lookup` (env-var name → value). `hostname`
+    /// returns the raw system hostname; it is only called when BLE is enabled
+    /// and `BLE_DEVICE_NAME` is unset. `ble_supported` is whether this
+    /// platform can run BLE; it sets the `BLE_ENABLED` default.
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
+        hostname: impl Fn() -> Option<String>,
         ble_supported: bool,
     ) -> anyhow::Result<Self> {
         let bind_addr = lookup("BIND_ADDR")
@@ -82,7 +90,7 @@ impl Config {
         let (ble, ble_unsupported) = match (ble_enabled, ble_supported) {
             (false, _) => (None, false),
             (true, false) => (None, true),
-            (true, true) => (Some(BleConfig::from_lookup(&lookup)?), false),
+            (true, true) => (Some(BleConfig::from_lookup(&lookup, &hostname)?), false),
         };
 
         Ok(Self {
@@ -94,14 +102,23 @@ impl Config {
 }
 
 impl BleConfig {
-    fn from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+    fn from_lookup(
+        lookup: &impl Fn(&str) -> Option<String>,
+        hostname: &impl Fn() -> Option<String>,
+    ) -> anyhow::Result<Self> {
         let pin = match lookup("BLE_PIN") {
             Some(pin) => BlePin::parse(&pin)?,
             None => bail!("BLE_PIN is required when BLE is enabled (or set BLE_ENABLED=false)"),
         };
 
-        let device_name =
-            lookup("BLE_DEVICE_NAME").unwrap_or_else(|| DEFAULT_BLE_DEVICE_NAME.into());
+        // An explicit BLE_DEVICE_NAME is used as given; otherwise derive it
+        // from the hostname so several Pis can be told apart.
+        let device_name = lookup("BLE_DEVICE_NAME").unwrap_or_else(|| {
+            hostname()
+                .as_deref()
+                .and_then(advertised_name)
+                .unwrap_or_else(|| DEFAULT_BLE_DEVICE_NAME.into())
+        });
         if device_name.trim().is_empty() {
             bail!("BLE_DEVICE_NAME must not be empty");
         }
@@ -114,6 +131,12 @@ impl BleConfig {
             iface,
         })
     }
+}
+
+/// Reads the raw kernel hostname from [`HOSTNAME_PATH`] with plain file I/O
+/// (never a shell or external command). `None` if it can't be read.
+fn read_hostname() -> Option<String> {
+    fs::read_to_string(HOSTNAME_PATH).ok()
 }
 
 /// Strict boolean: `true`/`false` (any case) or `1`/`0`. Anything else is an error.
@@ -133,12 +156,85 @@ mod tests {
 
     const PIN: &str = "4815162342";
 
+    /// Parses with no readable hostname (deterministic fallback).
     fn parse(vars: &[(&str, &str)], supported: bool) -> anyhow::Result<Config> {
+        parse_with_host(vars, None, supported)
+    }
+
+    fn parse_with_host(
+        vars: &[(&str, &str)],
+        host: Option<&str>,
+        supported: bool,
+    ) -> anyhow::Result<Config> {
         let map: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Config::from_lookup(|k| map.get(k).cloned(), supported)
+        Config::from_lookup(
+            |k| map.get(k).cloned(),
+            || host.map(str::to_owned),
+            supported,
+        )
+    }
+
+    fn device_name(vars: &[(&str, &str)], host: Option<&str>) -> String {
+        parse_with_host(vars, host, true)
+            .unwrap()
+            .ble
+            .expect("BLE enabled")
+            .device_name
+    }
+
+    #[test]
+    fn device_name_defaults_to_hostname() {
+        assert_eq!(
+            device_name(&[("BLE_PIN", PIN)], Some("garage-pi\n")),
+            "garage-pi"
+        );
+    }
+
+    #[test]
+    fn device_name_hostname_is_sanitized_and_capped() {
+        let name = device_name(&[("BLE_PIN", PIN)], Some("my pi!.very-long-hostname-here"));
+        assert_eq!(name, "mypi.very-long-hostn");
+        assert!(name.len() <= rpi_netmgr_core::device_name::MAX_ADV_NAME_LEN);
+    }
+
+    #[test]
+    fn device_name_falls_back_when_hostname_unusable() {
+        for host in [None, Some(""), Some("  \n"), Some("!!!")] {
+            assert_eq!(
+                device_name(&[("BLE_PIN", PIN)], host),
+                DEFAULT_BLE_DEVICE_NAME,
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_device_name_wins_over_hostname() {
+        assert_eq!(
+            device_name(
+                &[("BLE_PIN", PIN), ("BLE_DEVICE_NAME", "Kitchen Pi")],
+                Some("garage-pi")
+            ),
+            "Kitchen Pi"
+        );
+    }
+
+    #[test]
+    fn hostname_not_read_when_ble_disabled_or_name_set() {
+        let called = std::cell::Cell::new(false);
+        let host = || {
+            called.set(true);
+            Some("garage-pi".to_owned())
+        };
+        Config::from_lookup(|_| None, host, false).unwrap();
+        assert!(!called.get());
+
+        let vars: HashMap<&str, &str> = [("BLE_PIN", PIN), ("BLE_DEVICE_NAME", "x")].into();
+        Config::from_lookup(|k| vars.get(k).map(|v| v.to_string()), host, true).unwrap();
+        assert!(!called.get());
     }
 
     #[test]

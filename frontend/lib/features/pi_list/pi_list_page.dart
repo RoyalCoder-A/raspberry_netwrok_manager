@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../ble/pi_discovery.dart';
 import '../../ble/presence_scanner.dart';
 import '../../data/pi_repository.dart';
 import '../../design_system/design_system.dart';
@@ -16,10 +17,12 @@ class PiListPage extends StatefulWidget {
     super.key,
     required this.repository,
     required this.scanner,
+    required this.discovery,
   });
 
   final PiRepository repository;
   final PresenceScanner scanner;
+  final PiDiscovery discovery;
 
   @override
   State<PiListPage> createState() => _PiListPageState();
@@ -48,9 +51,22 @@ class _PiListPageState extends State<PiListPage> {
         .push(MaterialPageRoute<void>(builder: (_) => ManagePiPage(pi: pi)));
   }
 
-  void _openAddPi() {
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(builder: (_) => const AddPiPage()));
+  Future<void> _openAddPi() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<Pi>(
+        builder: (_) => AddPiPage(
+          repository: widget.repository,
+          discovery: widget.discovery,
+        ),
+      ),
+    );
+    // Add Pi's discovery scan replaced any running presence scan. Wait until
+    // it has fully stopped (a late stopScan would kill a new scan), then
+    // reload and rescan. Always reload: a Pi may have been saved even if the
+    // page didn't return it.
+    await widget.discovery.idle();
+    if (!mounted) return;
+    await _controller.load();
   }
 
   @override
