@@ -46,4 +46,5 @@ Each Pi now advertises its hostname over Bluetooth instead of the shared name `r
   - A "Couldn't save" error in the dialog.
 - `add_pi_page.dart` imports `ScannerFailureNotice` from `pi_list_page.dart`, so each file imports the other. It could move to a shared file later.
 - `pi_discovery.dart` calls two `@visibleForTesting` helpers from `presence_scanner.dart`, with `// ignore:` comments. Removing the annotation there would be cleaner.
+- **Follow-up (deploy):** the first-install env file used to set `BLE_DEVICE_NAME=rpi-netmgr`, which overrode the hostname default. `backend/deploy/pi-install.sh` now leaves it commented out (`HELPER_VERSION` 3, so the next deploy asks for the one-time bootstrap again). Pis installed earlier have to delete that line from `/etc/rpi-netmgr.env` by hand, then restart `rpi-netmgr`.
 - Out of scope: pairing and PIN entry, renaming or deleting Pis, a unique Pi ID in the advertisement.

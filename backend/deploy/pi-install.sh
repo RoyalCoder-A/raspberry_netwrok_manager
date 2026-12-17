@@ -20,7 +20,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-readonly HELPER_VERSION="2"
+readonly HELPER_VERSION="3"
 
 readonly DEPLOY_CONF=/etc/rpi-netmgr-deploy.conf
 readonly BASE_DIR=/opt/rpi-netmgr
@@ -276,7 +276,8 @@ ensure_env_file() {
         printf 'RUST_LOG=info\n'
         printf 'BLE_ENABLED=true\n'
         printf 'BLE_PIN=%s\n' "${pin}"
-        printf 'BLE_DEVICE_NAME=rpi-netmgr\n'
+        printf '# Unset: the Pi'\''s hostname (sanitized, max 20 bytes). Set to override:\n'
+        printf '# BLE_DEVICE_NAME=<name>\n'
         printf '# BLE_IFACE=wlan0\n'
     } >"${tmp}" || ! chown root:root "${tmp}" || ! chmod 0600 "${tmp}"; then
         rm -f "${tmp}"
