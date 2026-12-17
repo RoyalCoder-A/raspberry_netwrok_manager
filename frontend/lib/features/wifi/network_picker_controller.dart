@@ -39,6 +39,7 @@ String transportErrorText(WifiTransportException e, String iface) =>
       WifiTransportErrorKind.busy =>
         '$iface is already switching networks. Wait for it to finish, then '
             'try again.',
+      WifiTransportErrorKind.conflict => 'Connect another interface first.',
       WifiTransportErrorKind.unreachable => "Can't reach the Pi. Try again.",
       WifiTransportErrorKind.notFound => '$iface was not found on the Pi.',
       WifiTransportErrorKind.invalid =>

@@ -14,6 +14,11 @@ enum PiApiErrorKind {
   /// 409: a connect is already running on that interface.
   busy,
 
+  /// 409 on free: no other Wi-Fi/Ethernet interface is connected, so the
+  /// interface can't be freed. Told apart from [busy] by the server's error
+  /// message (see [HttpPiApiClient]).
+  conflict,
+
   /// 404: unknown interface (or not Wi-Fi).
   notFound,
 
@@ -60,6 +65,18 @@ abstract class PiApiClient {
   /// network).
   Future<WifiOperation> connect(String iface, String ssid, String? password);
 
+  /// `POST /wifi/{iface}/free`: disconnects [iface] and keeps it disconnected
+  /// (reserved for later use). Returns the updated interface. Idempotent.
+  ///
+  /// Throws [PiApiErrorKind.conflict] when no other interface is connected,
+  /// [PiApiErrorKind.busy] while a connect is running on [iface],
+  /// [PiApiErrorKind.notFound] for an unknown or non-Wi-Fi interface.
+  Future<NetInterface> free(String iface);
+
+  /// `POST /wifi/{iface}/unfree`: lets [iface] autoconnect again. Returns the
+  /// updated interface. Idempotent.
+  Future<NetInterface> unfree(String iface);
+
   /// Releases the underlying HTTP client.
   void close();
 }
@@ -77,7 +94,7 @@ class HttpPiApiClient implements PiApiClient {
   final String host;
   final int port;
 
-  /// Timeout for [health], [network] and [connect].
+  /// Timeout for [health], [network], [connect], [free] and [unfree].
   final Duration timeout;
 
   /// Timeout for [scan]: the Pi waits for a fresh Wi-Fi scan (up to ~5 s on
@@ -143,6 +160,21 @@ class HttpPiApiClient implements PiApiClient {
       );
 
   @override
+  Future<NetInterface> free(String iface) => _postEmpty(iface, 'free');
+
+  @override
+  Future<NetInterface> unfree(String iface) => _postEmpty(iface, 'unfree');
+
+  Future<NetInterface> _postEmpty(String iface, String action) => _send(
+    () => _client.post(
+      _uri(['wifi', iface, action]),
+      headers: {..._authHeaders, 'Content-Type': 'application/json'},
+      body: '{}',
+    ),
+    NetInterface.fromWrappedJson,
+  );
+
+  @override
   void close() {
     _client.close();
   }
@@ -165,15 +197,16 @@ class HttpPiApiClient implements PiApiClient {
 
     final code = res.statusCode;
     if (code < 200 || code >= 300) {
+      final message = _errorMessage(res);
       final kind = switch (code) {
         400 => PiApiErrorKind.invalid,
         401 => PiApiErrorKind.unauthorized,
         404 => PiApiErrorKind.notFound,
-        409 => PiApiErrorKind.busy,
+        409 => _conflictKind(message),
         503 => PiApiErrorKind.unavailable,
         _ => PiApiErrorKind.protocol,
       };
-      throw PiApiException(kind, _errorMessage(res), statusCode: code);
+      throw PiApiException(kind, message, statusCode: code);
     }
 
     try {
@@ -187,6 +220,18 @@ class HttpPiApiClient implements PiApiClient {
       );
     }
   }
+
+  /// Tells the two kinds of 409 apart. The server uses 409 both for a busy
+  /// interface (`Error::Busy`, "... busy" / "... in progress") and for the
+  /// free safety rule (`Error::Conflict`, "no other connected interface"),
+  /// with only the `{"error"}` text differing. Heuristic: a message that
+  /// mentions "no other connected interface" is a conflict; everything else
+  /// (including unknown wording) stays [PiApiErrorKind.busy], the historical
+  /// meaning of 409.
+  static PiApiErrorKind _conflictKind(String message) =>
+      message.toLowerCase().contains('no other connected interface')
+      ? PiApiErrorKind.conflict
+      : PiApiErrorKind.busy;
 
   /// The server's `{"error": "..."}` message, or the reason phrase.
   static String _errorMessage(http.Response res) {

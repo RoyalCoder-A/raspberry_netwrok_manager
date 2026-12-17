@@ -14,6 +14,9 @@ const HOSTNAME_PATH: &str = "/proc/sys/kernel/hostname";
 /// `StateDirectory` of the unit (mode 0700).
 pub const DEFAULT_API_TOKEN_FILE: &str = "/var/lib/rpi-netmgr/api-token";
 
+/// Default for `FREE_IFACES_FILE` (inside the same `StateDirectory`).
+pub const DEFAULT_FREE_IFACES_FILE: &str = "/var/lib/rpi-netmgr/free-ifaces.json";
+
 /// Whether BLE support is compiled into this binary.
 pub const BLE_SUPPORTED: bool = cfg!(target_os = "linux");
 
@@ -26,6 +29,10 @@ pub struct Config {
     /// (`/var/lib/rpi-netmgr/api-token`). The API bearer token is loaded from
     /// this file at startup, or generated and written there (mode 0600).
     pub api_token_file: PathBuf,
+    /// `FREE_IFACES_FILE`, default [`DEFAULT_FREE_IFACES_FILE`]
+    /// (`/var/lib/rpi-netmgr/free-ifaces.json`). The persisted set of freed
+    /// Wi-Fi interfaces.
+    pub free_ifaces_file: PathBuf,
     /// BLE IP discovery settings. `None` when BLE is disabled or unsupported.
     pub ble: Option<BleConfig>,
     /// `BLE_ENABLED=true` was requested on a platform without BLE support.
@@ -96,6 +103,12 @@ impl Config {
             None => PathBuf::from(DEFAULT_API_TOKEN_FILE),
         };
 
+        let free_ifaces_file = match lookup("FREE_IFACES_FILE") {
+            Some(path) if path.trim().is_empty() => bail!("FREE_IFACES_FILE must not be empty"),
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(DEFAULT_FREE_IFACES_FILE),
+        };
+
         let ble_enabled = match lookup("BLE_ENABLED") {
             Some(v) => parse_bool(&v).context("BLE_ENABLED must be true/false/1/0")?,
             None => ble_supported,
@@ -110,6 +123,7 @@ impl Config {
         Ok(Self {
             bind_addr,
             api_token_file,
+            free_ifaces_file,
             ble,
             ble_unsupported,
         })

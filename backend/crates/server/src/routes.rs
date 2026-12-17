@@ -36,6 +36,8 @@ fn api_v1(state: AppState) -> Router<AppState> {
         .route("/network", get(network))
         .route("/wifi/{iface}/networks", get(wifi_networks))
         .route("/wifi/{iface}/connect", post(wifi_connect))
+        .route("/wifi/{iface}/free", post(wifi_free))
+        .route("/wifi/{iface}/unfree", post(wifi_unfree))
         // `route_layer`: unknown paths stay 404 instead of turning into 401.
         .route_layer(middleware::from_fn_with_state(state, require_bearer));
     Router::new().route("/health", get(health)).merge(protected)
@@ -132,6 +134,32 @@ async fn wifi_connect(
         }),
     )
         .into_response())
+}
+
+/// `POST /wifi/{iface}/free` and `/unfree` response.
+#[derive(Debug, Serialize)]
+struct InterfaceResponse {
+    interface: InterfaceStatus,
+}
+
+/// `POST /wifi/{iface}/free`: disconnects `iface` and keeps it from
+/// autoconnecting. Takes no body (any body is ignored).
+async fn wifi_free(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+) -> Result<Json<InterfaceResponse>, ApiError> {
+    let interface = state.wifi.free(&iface).await?;
+    Ok(Json(InterfaceResponse { interface }))
+}
+
+/// `POST /wifi/{iface}/unfree`: makes `iface` usable again. Takes no body
+/// (any body is ignored).
+async fn wifi_unfree(
+    State(state): State<AppState>,
+    Path(iface): Path<String>,
+) -> Result<Json<InterfaceResponse>, ApiError> {
+    let interface = state.wifi.unfree(&iface).await?;
+    Ok(Json(InterfaceResponse { interface }))
 }
 
 fn bad_body(rejection: &JsonRejection) -> Response {

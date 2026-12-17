@@ -7,6 +7,10 @@ enum WifiTransportErrorKind {
   /// A connect is already running on that interface.
   busy,
 
+  /// The interface can't be freed: no other Wi-Fi/Ethernet interface is
+  /// connected.
+  conflict,
+
   /// The Pi can't be reached over this transport (HTTP timeout or socket
   /// error, BLE link dropped or timed out).
   unreachable,
@@ -51,6 +55,15 @@ abstract class WifiTransport {
 
   /// The current state of [iface], or null if the Pi doesn't report it.
   Future<NetInterface?> status(String iface);
+
+  /// Frees [iface]: disconnects it and blocks autoconnect. Returns its new
+  /// state. Throws [WifiTransportErrorKind.conflict] when no other interface
+  /// is connected.
+  Future<NetInterface> free(String iface);
+
+  /// Makes a freed [iface] usable again (autoconnect back on). Returns its
+  /// new state.
+  Future<NetInterface> unfree(String iface);
 }
 
 /// [WifiTransport] over the Pi's HTTP API.
@@ -75,6 +88,12 @@ class HttpWifiTransport implements WifiTransport {
   Future<NetInterface?> status(String iface) =>
       _run((c) async => (await c.network()).interface(iface));
 
+  @override
+  Future<NetInterface> free(String iface) => _run((c) => c.free(iface));
+
+  @override
+  Future<NetInterface> unfree(String iface) => _run((c) => c.unfree(iface));
+
   Future<T> _run<T>(Future<T> Function(PiApiClient c) op) async {
     try {
       try {
@@ -93,6 +112,7 @@ class HttpWifiTransport implements WifiTransport {
   static WifiTransportErrorKind _kindOf(PiApiErrorKind kind) => switch (kind) {
     PiApiErrorKind.unauthorized => WifiTransportErrorKind.unauthorized,
     PiApiErrorKind.busy => WifiTransportErrorKind.busy,
+    PiApiErrorKind.conflict => WifiTransportErrorKind.conflict,
     PiApiErrorKind.notFound => WifiTransportErrorKind.notFound,
     PiApiErrorKind.invalid => WifiTransportErrorKind.invalid,
     PiApiErrorKind.unavailable => WifiTransportErrorKind.unavailable,
@@ -128,6 +148,13 @@ class BleWifiTransport implements WifiTransport {
     return null;
   });
 
+  @override
+  Future<NetInterface> free(String iface) => _run(() => _link.wifiFree(iface));
+
+  @override
+  Future<NetInterface> unfree(String iface) =>
+      _run(() => _link.wifiUnfree(iface));
+
   Future<T> _run<T>(Future<T> Function() op) async {
     try {
       try {
@@ -158,6 +185,7 @@ class BleWifiTransport implements WifiTransport {
     return switch (e.kind) {
       PiLinkErrorKind.remote => switch (e.remoteCode) {
         PiRemoteError.busy => WifiTransportErrorKind.busy,
+        PiRemoteError.conflict => WifiTransportErrorKind.conflict,
         PiRemoteError.notFound => WifiTransportErrorKind.notFound,
         PiRemoteError.invalidInput => WifiTransportErrorKind.invalid,
         PiRemoteError.unavailable => WifiTransportErrorKind.unavailable,

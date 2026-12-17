@@ -91,6 +91,18 @@ pub fn interface_state(state: u32) -> InterfaceState {
     }
 }
 
+/// Whether a device in `NMDeviceState` `state` has a connection that
+/// `Device.Disconnect()` would tear down (preparing … activated). Devices
+/// that are disconnected, deactivating, failed, unavailable or unmanaged
+/// count as already disconnected.
+pub fn is_active_device_state(state: u32) -> bool {
+    (device_state::PREPARE..=device_state::ACTIVATED).contains(&state)
+}
+
+/// D-Bus error name NetworkManager returns from `Device.Disconnect()` when
+/// the device has no active connection.
+pub const ERR_NOT_ACTIVE: &str = "org.freedesktop.NetworkManager.Device.NotActive";
+
 /// Decodes an SSID from its raw bytes. Returns `None` for non-UTF-8 SSIDs:
 /// they couldn't be connected to through the API (which takes UTF-8 SSIDs),
 /// so they aren't listed. Empty/hidden SSIDs are returned as is; the service
@@ -369,10 +381,10 @@ mod dbus {
     };
 
     use super::{
-        Activation, ActivationTracker, DEVICE_TYPE_ETHERNET, DEVICE_TYPE_WIFI, NewProfileSecurity,
-        ProfileInfo, ProfileSettings, SettingValue, ap_requires_password, choose_profile,
-        first_ipv4, interface_state, is_settings_path, key_mgmt, new_profile_settings,
-        signal_percent, ssid_from_bytes, stale_profiles,
+        Activation, ActivationTracker, DEVICE_TYPE_ETHERNET, DEVICE_TYPE_WIFI, ERR_NOT_ACTIVE,
+        NewProfileSecurity, ProfileInfo, ProfileSettings, SettingValue, ap_requires_password,
+        choose_profile, first_ipv4, interface_state, is_active_device_state, is_settings_path,
+        key_mgmt, new_profile_settings, signal_percent, ssid_from_bytes, stale_profiles,
     };
 
     const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
@@ -438,6 +450,11 @@ mod dbus {
             fn ip4_config(&self) -> zbus::Result<OwnedObjectPath>;
             #[zbus(property(emits_changed_signal = "false"))]
             fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;
+            /// Writes the (runtime-only) `Autoconnect` property.
+            #[zbus(property(emits_changed_signal = "false"))]
+            fn set_autoconnect(&self, value: bool) -> zbus::Result<()>;
+
+            fn disconnect(&self) -> zbus::Result<()>;
 
             #[zbus(signal)]
             fn state_changed(
@@ -718,6 +735,61 @@ mod dbus {
                     .await
             })
             .await
+        }
+
+        /// Finds the Wi-Fi device `iface` and returns a proxy for it.
+        /// `NotFound` if there is none.
+        async fn wifi_device_proxy(
+            &self,
+            conn: &Connection,
+            iface: &str,
+        ) -> Result<DeviceProxy<'static>> {
+            let device = match find_wifi_device(conn, iface).await {
+                Ok(Some(d)) => d,
+                Ok(None) => return Err(Error::NotFound(format!("Wi-Fi interface {iface}"))),
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            match proxy_at!(DeviceProxy, conn, device.path).await {
+                Ok(p) => Ok(p),
+                Err(e) => Err(self.map_err(e).await),
+            }
+        }
+
+        async fn set_autoconnect_impl(&self, iface: &str, enabled: bool) -> Result<()> {
+            let conn = self.connection().await?;
+            let dev = self.wifi_device_proxy(&conn, iface).await?;
+            match dev.set_autoconnect(enabled).await {
+                Ok(()) => Ok(()),
+                Err(e) => Err(self.map_err(e).await),
+            }
+        }
+
+        async fn disconnect_impl(&self, iface: &str) -> Result<()> {
+            let conn = self.connection().await?;
+            let dev = self.wifi_device_proxy(&conn, iface).await?;
+            let state = match dev.state().await {
+                Ok(s) => s,
+                Err(e) => return Err(self.map_err(e).await),
+            };
+            if !is_active_device_state(state) {
+                return Ok(());
+            }
+            let err = match dev.disconnect().await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            if matches!(&err, zbus::Error::MethodError(name, _, _) if name.as_str() == ERR_NOT_ACTIVE)
+            {
+                return Ok(());
+            }
+            // The connection may have gone down by itself in the meantime.
+            if !is_unreachable(&err)
+                && let Ok(state) = dev.state().await
+                && !is_active_device_state(state)
+            {
+                return Ok(());
+            }
+            Err(self.map_err(err).await)
         }
 
         /// Runs the whole connect; records a profile it created in `created`
@@ -1188,6 +1260,18 @@ mod dbus {
 
         fn delete<'a>(&'a self, conn: &'a ConnRef) -> BoxFuture<'a, Result<()>> {
             Box::pin(self.delete_impl(conn))
+        }
+
+        fn set_autoconnect<'a>(
+            &'a self,
+            iface: &'a str,
+            enabled: bool,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(self.set_autoconnect_impl(iface, enabled))
+        }
+
+        fn disconnect<'a>(&'a self, iface: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(self.disconnect_impl(iface))
         }
     }
 }

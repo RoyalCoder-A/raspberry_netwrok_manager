@@ -243,6 +243,7 @@ class NetInterface {
     this.signal,
     this.ipv4,
     this.operation,
+    this.free = false,
   });
 
   factory NetInterface.fromJson(Object? json) {
@@ -257,7 +258,21 @@ class NetInterface {
       signal: _optInt(m, 'signal', w),
       ipv4: _optString(m, 'ipv4', w),
       operation: op == null ? null : WifiOperation.fromJson(op),
+      // Older backends don't send "free": missing (or null) means false.
+      free: m['free'] == null ? false : _bool(m, 'free', w),
     );
+  }
+
+  /// Parses `{"interface": {...}}`, the response of
+  /// `POST /wifi/{iface}/free|unfree` and the `data` of the BLE `free` and
+  /// `unfree` results.
+  factory NetInterface.fromWrappedJson(Object? json) {
+    const w = 'InterfaceResponse';
+    final m = _map(json, w);
+    if (!m.containsKey('interface')) {
+      throw FormatException('$w JSON must contain "interface"', json);
+    }
+    return NetInterface.fromJson(m['interface']);
   }
 
   final String name;
@@ -270,6 +285,10 @@ class NetInterface {
   final String? ipv4;
   final WifiOperation? operation;
 
+  /// Whether the interface is freed (disconnected, autoconnect blocked and
+  /// reserved for later use). Always false from backends without the feature.
+  final bool free;
+
   bool get isConnected => state == InterfaceState.connected;
 
   @override
@@ -281,16 +300,18 @@ class NetInterface {
       other.ssid == ssid &&
       other.signal == signal &&
       other.ipv4 == ipv4 &&
-      other.operation == operation;
+      other.operation == operation &&
+      other.free == free;
 
   @override
   int get hashCode =>
-      Object.hash(name, kind, state, ssid, signal, ipv4, operation);
+      Object.hash(name, kind, state, ssid, signal, ipv4, operation, free);
 
   @override
   String toString() =>
       'NetInterface(name: $name, kind: ${kind.name}, state: ${state.name}, '
-      'ssid: $ssid, signal: $signal, ipv4: $ipv4, operation: $operation)';
+      'ssid: $ssid, signal: $signal, ipv4: $ipv4, operation: $operation, '
+      'free: $free)';
 }
 
 /// Response of `GET /api/v1/network`.

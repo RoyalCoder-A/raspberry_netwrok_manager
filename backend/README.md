@@ -4,7 +4,7 @@ Rust backend for the Raspberry Pi Network Manager. A single binary, `rpi-netmgr-
 
 - **HTTP API** (axum) under `/api/v1`, listening on `BIND_ADDR`. Every route except `/health` needs a Bearer token (see [HTTP API](#http-api)).
 - **BLE IP discovery and Wi-Fi provisioning** (Linux only, via BlueZ/`bluer`): a GATT service that lets the mobile app find the Pi's private IPv4 address, HTTP port and API token, and manage its Wi-Fi interfaces when the Pi has no network. Before the app can use it, it must unlock the service with a fixed PIN.
-- **Wi-Fi management** through NetworkManager over the system D-Bus: status, scan and connect, per Wi-Fi interface (`wlan0`, a USB dongle `wlan1`, …), with automatic revert to the previous network when a switch fails.
+- **Wi-Fi management** through NetworkManager over the system D-Bus: status, scan and connect, per Wi-Fi interface (`wlan0`, a USB dongle `wlan1`, …), with automatic revert to the previous network when a switch fails. A Wi-Fi interface can also be **freed** (kept disconnected for later use, e.g. a hotspot) while the Pi stays connected over another interface (see [Freeing a Wi-Fi interface](#freeing-a-wi-fi-interface)).
 
 The BLE part runs as a background task next to the HTTP server. If Bluetooth is unavailable (no adapter, `bluetoothd` down), the error is logged and BLE retries every 30 s. The HTTP API keeps running.
 
@@ -82,6 +82,7 @@ cargo build
 | `BIND_ADDR` | `0.0.0.0:8080` | HTTP listen address. Its port is the `port` reported over BLE. If the IP is a specific IPv4 (not `0.0.0.0`), that IP is reported as-is. |
 | `RUST_LOG` | `rpi_netmgr_server=debug,tower_http=info` | `tracing` env-filter directive, e.g. `info` or `rpi_netmgr_server=trace`. |
 | `API_TOKEN_FILE` | `/var/lib/rpi-netmgr/api-token` | HTTP API token file. Created on first start (64 hex chars from the OS RNG, mode `0600`, written atomically); reused afterwards; regenerated if its content is invalid. The systemd unit creates the directory with `StateDirectory=rpi-netmgr` (`StateDirectoryMode=0700`). |
+| `FREE_IFACES_FILE` | `/var/lib/rpi-netmgr/free-ifaces.json` | Persisted set of freed Wi-Fi interfaces, JSON `{"ifaces":["wlan0",…]}`. Written atomically (temp file `0600`, then rename; missing parent dirs created `0700`) on every free/unfree. Missing → nothing is free. Unreadable or corrupt → a warning is logged and nothing is free (the next free/unfree rewrites it). An empty value is a startup error. Lives in the same `StateDirectory` as the token, so it survives reboots, updates and rollbacks. |
 | `BLE_ENABLED` | `true` on Linux, `false` elsewhere | Enables BLE IP discovery. Accepts only `true`/`false`/`1`/`0` (any case). Any other value, including an empty string, is a startup error. If set to `true` on a non-Linux system, a warning is logged and BLE is skipped; `BLE_PIN` is then not required. |
 | `BLE_PIN` | *(none; required when BLE is enabled)* | App-level PIN, **6–16 ASCII digits**. Missing or invalid → the server refuses to start. It is never logged, and it is redacted in `Debug` output. |
 | `BLE_DEVICE_NAME` | the Pi's hostname, else `rpi-netmgr` | BLE local name in the advertisement. When unset, the hostname is read from `/proc/sys/kernel/hostname` (file read, no command) and sanitized: trimmed, only ASCII letters, digits, `-`, `_` and `.` kept, cut to **20 bytes**. If the hostname can't be read or nothing is left, `rpi-netmgr` is used. An explicit value is used as given; it must not be empty or whitespace-only (startup error). Keep it at 20 bytes or less so it fits in the scan response. |
@@ -119,10 +120,12 @@ The token is the content of `API_TOKEN_FILE` (default `/var/lib/rpi-netmgr/api-t
 | `GET /health` | `200 {"name":"rpi-netmgr","version":"…"}`, no auth | — |
 | `GET /network` | `200 {"hostname","version","primary_ip","port","interfaces":[Interface]}` | 401, 503 |
 | `GET /wifi/{iface}/networks` | `200 {"networks":[Network]}` (rescans first; takes a few seconds) | 400 bad name, 401, 404 unknown or not Wi-Fi, 503 |
-| `POST /wifi/{iface}/connect` body `{"ssid":"…","password":"…"\|null}` | `202 {"operation":Operation}` (state `connecting`) | 400 invalid SSID/password, 401, 404, 409 a connect already runs on this interface, 503 |
+| `POST /wifi/{iface}/connect` body `{"ssid":"…","password":"…"\|null}` | `202 {"operation":Operation}` (state `connecting`). If the interface is free, it is unfreed first. | 400 invalid SSID/password, 401, 404, 409 a connect (or a free/unfree) already runs on this interface, 503 |
+| `POST /wifi/{iface}/free` (no body) | `200 {"interface":Interface}` with `"free":true`. Idempotent. | 400 bad name, 401, 404 unknown or not Wi-Fi, 409 busy (`{"error":"busy: …"}`: a connect or free/unfree runs on it) or conflict (`{"error":"conflict: no other connected interface"}`), 500 the free set couldn't be saved, 503 |
+| `POST /wifi/{iface}/unfree` (no body) | `200 {"interface":Interface}` with `"free":false`. Idempotent (also for an interface that isn't free). | 400, 401, 404, 409 busy (a free/unfree runs on it), 500, 503 |
 
 Shapes:
-- **Interface:** `{"name":"wlan0","kind":"wifi"|"ethernet","state":"connected"|"connecting"|"disconnected"|"unavailable","ssid":str|null,"signal":0-100|null,"ipv4":"192.168.1.20"|null,"operation":Operation|null}`
+- **Interface:** `{"name":"wlan0","kind":"wifi"|"ethernet","state":"connected"|"connecting"|"disconnected"|"unavailable","ssid":str|null,"signal":0-100|null,"ipv4":"192.168.1.20"|null,"operation":Operation|null,"free":bool}` (`free` is always `false` for Ethernet)
 - **Network:** `{"ssid":"Home","signal":0-100,"secure":bool,"in_use":bool}`. Deduplicated by SSID (strongest kept), hidden networks dropped, sorted by signal (strongest first).
 - **Operation** (latest connect on that interface): `{"state":"connecting"|"succeeded"|"failed","ssid":"Home","error":null|"wrong_password"|"not_found"|"timeout"|"failed","reverted":bool}`
 - **Errors:** `{"error":"<message>"}` with the status codes above.
@@ -132,6 +135,18 @@ Input rules (the same over BLE): interface name `^[a-zA-Z0-9_-]{1,15}$` and must
 **Connect is fire-and-forget.** The switch runs in the background (up to 30 s), so a phone connected through the interface being switched isn't left hanging. Poll `GET /network` until that interface's `operation.state` is no longer `connecting`. On failure the Pi deletes a profile it just created, re-activates the previous connection on that interface and reports `"reverted":true` (`false` if there was nothing to go back to). Each interface is independent: `wlan0` and `wlan1` can be switched separately.
 
 Passwords are never returned, logged or included in `Debug` output.
+
+### Freeing a Wi-Fi interface
+
+**Free** takes a Wi-Fi interface out of normal use so a later feature (e.g. a hotspot) can use it: the backend disconnects it and turns off its NetworkManager autoconnect, so it stays disconnected. NetworkManager keeps managing it, and saved Wi-Fi profiles are kept. Ethernet interfaces can't be freed (404).
+
+**Safety rule.** Freeing is only allowed while at least one **other** Wi-Fi or Ethernet interface (NetworkManager lists no virtual ones) is `connected` with a private RFC1918 IPv4 (`10/8`, `172.16/12`, `192.168/16`). Interfaces that are free themselves don't count as that remaining link. Otherwise the request is refused with `409 {"error":"conflict: no other connected interface"}` (BLE: `conflict`). The checks run in this order: valid name (400) → Wi-Fi interface (404) → no connect, free or unfree running on it (409 busy) → safety rule (409 conflict). Freeing an already free interface returns 200 again, as long as the rule holds.
+
+**Use again** (`unfree`) removes the interface from the free set and turns autoconnect back on. NetworkManager then reconnects it to the best saved profile by itself (the response may still show `disconnected`; poll `GET /network`). Connecting a free interface to a network (`POST /wifi/{iface}/connect` or the BLE `connect`) also unfrees it first.
+
+**Persistence.** The free set is stored in `FREE_IFACES_FILE` (default `/var/lib/rpi-netmgr/free-ifaces.json`) and survives restarts and reboots. NetworkManager's per-device autoconnect flag is runtime-only (a reboot or a NetworkManager restart resets it), so the server re-applies the set: once at startup before it starts listening (bounded to 15 s), then every **30 s** in the background. Each pass turns autoconnect off and disconnects every stored interface that is present; interfaces that are absent (e.g. an unplugged USB dongle) stay in the set and are handled when they reappear. Failures are logged at `warn` and never stop the server. Worst case, a freed interface reconnects for up to 30 s after NetworkManager restarts.
+
+If the client reaches the Pi through the interface it frees, the response may never arrive. The app then re-reads Info over BLE to get the Pi's new IP.
 
 **Accepted risk: plain HTTP on the LAN.** There is no TLS. The Bearer token and Wi-Fi passwords sent to `/connect` travel unencrypted over the local network, so anyone who can sniff that network can capture them. This is accepted for a home LAN. Use the BLE path (encrypted link) to send a password when the LAN isn't trusted.
 
@@ -182,8 +197,12 @@ Same operations as the HTTP API, for when the Pi has no reachable IP. The client
 |---|---|
 | `{"op":"status"}` | All interfaces (same Interface shape as `GET /network`), paged |
 | `{"op":"scan","iface":"wlan0"}` | Scan on that interface (same Network shape as `GET /wifi/{iface}/networks`), paged. Takes a few seconds. |
-| `{"op":"connect","iface":"wlan0","ssid":"Home","password":"…"}` | Start switching that interface. `"password":null` (or omitted) for an open network. |
+| `{"op":"connect","iface":"wlan0","ssid":"Home","password":"…"}` | Start switching that interface. `"password":null` (or omitted) for an open network. Unfrees a free interface first. |
+| `{"op":"free","iface":"wlan0"}` | Free that interface (same as `POST /wifi/{iface}/free`, same checks and [safety rule](#freeing-a-wi-fi-interface)) |
+| `{"op":"unfree","iface":"wlan0"}` | Use that interface again (same as `POST /wifi/{iface}/unfree`) |
 | `{"op":"page","page":1}` | Page `n` (0-based) of this device's last paged result (status or scan) |
+
+Status items carry `"free":bool` like `GET /network`.
 
 **Results** (UTF-8 JSON, each ≤ 512 B):
 
@@ -193,6 +212,7 @@ Same operations as the HTTP API, for when the Pi has no reachable IP. The client
 | Command still running | `{"op":"scan","ok":true,"pending":true}` |
 | Paged success (status, scan, page) | `{"op":"scan","ok":true,"page":0,"pages":3,"data":[…]}` (`op` is the original `status`/`scan`, also for `page` commands) |
 | Connect started | `{"op":"connect","ok":true,"page":0,"pages":1,"data":{"operation":{"state":"connecting","ssid":"Home","error":null,"reverted":false}}}` |
+| Free / unfree done | `{"op":"free","ok":true,"page":0,"pages":1,"data":{"interface":{"name":"wlan0","kind":"wifi","state":"disconnected","ssid":null,"signal":null,"ipv4":null,"operation":null,"free":true}}}` (`op` is `free` or `unfree`; `interface` is the Interface shape). Single page: it doesn't replace the pages of the last status/scan. |
 | Failure | `{"op":"scan","ok":false,"error":"<code>"}` (`op` is `null` when the command couldn't be parsed) |
 
 Error codes:
@@ -201,8 +221,9 @@ Error codes:
 |---|---|
 | `invalid_input` | Bad interface name, SSID or password (same rules as HTTP); or a `page` number past the last page |
 | `not_found` | Unknown or non-Wi-Fi interface; or `page` with no paged result yet |
-| `busy` | A connect already runs on that interface; or this device sent a command while its previous one is still pending (the new command is **not** run) |
-| `unavailable` | NetworkManager isn't reachable |
+| `busy` | A connect, free or unfree already runs on that interface; or this device sent a command while its previous one is still pending (the new command is **not** run) |
+| `conflict` | `free` refused by the safety rule: no other non-free Wi-Fi/Ethernet interface is connected with a private IPv4 (HTTP: `409 conflict: no other connected interface`) |
+| `unavailable` | NetworkManager isn't reachable; or the free set couldn't be saved (HTTP: 500) |
 | `unauthorized` | Reserved (the backend reported an authorization failure) |
 | `bad_command` | Invalid JSON, not an object, unknown `op`, or missing/mistyped fields |
 | `too_large` | The command is over 512 B, or a list item can't fit in one 512-byte page |
@@ -211,7 +232,7 @@ Error codes:
 
 **Polling.** Commands run asynchronously. After a write, read WifiResult until it no longer contains `"pending":true` (e.g. every 300–500 ms; a scan takes a few seconds). Each device has at most one command in flight. A command sent while one is pending is answered with `busy`; the pending command's result replaces that `busy` when it finishes.
 
-**Paging.** List results are split so every page serializes to at most 512 B, including escaping (an SSID with control characters escapes to `\u00XX`, up to 6 bytes per byte). Every item appears on exactly one page, in order. An item too big for a page on its own has the control characters in its strings replaced with U+FFFD. At most 128 pages are kept. To read everything: take page 0 from the command's result, then for `page` = 1 … `pages - 1` write `{"op":"page","page":n}` and read WifiResult. `page` commands are answered immediately (no pending state).
+**Paging.** List results are split so every page serializes to at most 512 B, including escaping (an SSID with control characters escapes to `\u00XX`, up to 6 bytes per byte). Every item appears on exactly one page, in order. An item too big for a page on its own has the control characters in its strings replaced with U+FFFD. The same applies to the single-page free/unfree result. Worst case for one Interface (15-byte name, 32-byte SSID of control characters, an operation SSID of 32 `"`, longest enum values, `"free":false`): 471 B escaped, 375 B after the replacement, so a status page (≤ 58 B envelope) and a free/unfree result (≤ 437 B) always fit and never fail with `too_large`. At most 128 pages are kept. To read everything: take page 0 from the command's result, then for `page` = 1 … `pages - 1` write `{"op":"page","page":n}` and read WifiResult. `page` commands are answered immediately (no pending state).
 
 **Client flow for Wi-Fi provisioning:**
 1. Connect, bond and write the PIN to Auth (see the client flow above).
@@ -268,6 +289,19 @@ Requires NetworkManager (Bookworm+). Get the token on the Pi with `sudo cat /var
 - [ ] **BLE isolation**: with two phones authorized, phone B reading WifiResult never sees phone A's result. After a disconnect and reconnect + PIN, WifiResult is empty.
 - [ ] **BLE errors**: write `{"op":"nope"}` → `bad_command`; a 600-byte command → `too_large`; write a command, then a second one before the first is done → `busy`.
 - [ ] **NetworkManager down**: `sudo systemctl stop NetworkManager`; `GET /network` → `503` and BLE status → `unavailable`, while `/health` and BLE Info keep working. Start it again afterwards.
+
+### Free interface checklist
+
+Use a client that reaches the Pi over `eth0` (or `wlan1`), not over `wlan0`.
+
+- [ ] **Free wlan0** with `eth0` (or `wlan1`) connected: `curl -X POST -H "Authorization: Bearer <token>" http://<pi-ip>:8080/api/v1/wifi/wlan0/free` → `200` with `"free":true`. `nmcli device status` shows `wlan0` `disconnected`, and `nmcli -f GENERAL.AUTOCONNECT device show wlan0` shows `no`. `GET /network` shows `"free":true` for `wlan0` only. `sudo cat /var/lib/rpi-netmgr/free-ifaces.json` is `{"ifaces":["wlan0"]}`, and `sudo ls -l` on it shows `-rw------- root`. A second POST → `200` again.
+- [ ] **Free over BLE**: after the PIN, `{"op":"unfree","iface":"wlan0"}` then `{"op":"free","iface":"wlan0"}` return `ok:true` with `data.interface.free` `false`/`true`. `{"op":"status"}` items carry `"free"`. Every value is ≤ 512 bytes.
+- [ ] **Stays free**: `sudo nmcli device set wlan0 autoconnect yes && sudo nmcli device connect wlan0`. Within about 30 s, `wlan0` is disconnected again and autoconnect is `no`. Also `sudo systemctl restart NetworkManager`: `wlan0` stays (or within 30 s goes back to) disconnected.
+- [ ] **Reboot**: `sudo reboot`. Afterwards `wlan0` is still disconnected, `GET /network` shows `"free":true`, and the journal shows `free interfaces loaded` with `wlan0`.
+- [ ] **Use again**: `POST /api/v1/wifi/wlan0/unfree` → `200` with `"free":false`. Within a few seconds NetworkManager reconnects `wlan0` to its saved network, the file no longer lists `wlan0`, and after a reboot it is still in normal use.
+- [ ] **Connect unfrees**: free `wlan0`, then `POST /wifi/wlan0/connect` to a known network → `202`; `wlan0` connects and shows `"free":false`.
+- [ ] **Refusal**: with `wlan0` the only connected interface (unplug Ethernet, disconnect `wlan1`; use BLE or a client on `wlan0`): HTTP free → `409 {"error":"conflict: no other connected interface"}`, BLE free → `{"op":"free","ok":false,"error":"conflict"}`, and `wlan0` stays connected. With `wlan1` connected but itself free, freeing `wlan0` is still refused. `POST /wifi/eth0/free` → `404`.
+- [ ] **Free the client's path**: from a phone on the same Wi-Fi as `wlan0` with `eth0` up, free `wlan0` in the app. The HTTP response may be lost; the app re-reads Info over BLE and continues on the `eth0` IP.
 
 ## Deploy to a Pi
 
@@ -385,6 +419,6 @@ journalctl -u rpi-netmgr -f
 
 The unit starts after `bluetooth.service` and `network-online.target`, and pulls in `bluetooth.service` with `Wants=` (not `Requires=`). Stopping or restarting bluetooth therefore doesn't stop the server: the HTTP API keeps running and the BLE task reconnects within about 30 s. The unit restarts on failure. The PIN lives only in `/etc/rpi-netmgr.env`.
 
-The unit sets `StateDirectory=rpi-netmgr` and `StateDirectoryMode=0700`, so systemd creates `/var/lib/rpi-netmgr` (root, `0700`) before start; the API token file (`0600`) lives there and survives updates and rollbacks. When running the binary by hand, create the directory yourself or point `API_TOKEN_FILE` somewhere writable.
+The unit sets `StateDirectory=rpi-netmgr` and `StateDirectoryMode=0700`, so systemd creates `/var/lib/rpi-netmgr` (root, `0700`) before start; the API token file and the free-interfaces file (both `0600`) live there and survive updates and rollbacks. When running the binary by hand, create the directory yourself or point `API_TOKEN_FILE` and `FREE_IFACES_FILE` somewhere writable.
 
 Hardening (see comments in the file): the service runs as root, because the BlueZ D-Bus policy needs it. It has **no capabilities** (`CapabilityBoundingSet=` and `AmbientCapabilities=` are empty), plus `PrivateDevices`, `MemoryDenyWriteExecute`, `ProtectSystem=full` and others. D-Bus and network access still work. Wi-Fi changes go through NetworkManager over D-Bus (NetworkManager does the privileged work, and its polkit policy allows root), so no extra capability is needed.

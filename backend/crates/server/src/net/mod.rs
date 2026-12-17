@@ -68,4 +68,12 @@ impl WifiBackend for UnavailableBackend {
     fn delete<'a>(&'a self, _conn: &'a ConnRef) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Err(Error::Unavailable(UNAVAILABLE.into())) })
     }
+
+    fn set_autoconnect<'a>(&'a self, _iface: &'a str, _enabled: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(UNAVAILABLE.into())) })
+    }
+
+    fn disconnect<'a>(&'a self, _iface: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unavailable(UNAVAILABLE.into())) })
+    }
 }

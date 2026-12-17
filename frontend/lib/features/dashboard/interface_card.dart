@@ -14,23 +14,72 @@ import '../wifi/network_picker_controller.dart';
 
 /// One Wi-Fi interface: network, signal, IP, the latest switch and a button
 /// to change (or, when disconnected, connect) the network.
+///
+/// A free interface shows a Free badge, "Reserved for later use", a **Use
+/// again** button and **Change network**. Otherwise a **Free** action shows
+/// when [onFree] is given.
 class InterfaceCard extends StatelessWidget {
-  const InterfaceCard({super.key, required this.iface, required this.onPick});
+  const InterfaceCard({
+    super.key,
+    required this.iface,
+    required this.onPick,
+    this.onFree,
+    this.onUseAgain,
+    this.enabled = true,
+    this.working = false,
+  });
 
   final NetInterface iface;
 
   /// Opens the network picker for [iface]. Null disables the button.
   final VoidCallback? onPick;
 
+  /// Asks to free [iface]. Null hides the Free action.
+  final VoidCallback? onFree;
+
+  /// Unfrees [iface] (free cards only). Null disables the button.
+  final VoidCallback? onUseAgain;
+
+  /// False disables every action, e.g. while a free or unfree runs.
+  final bool enabled;
+
+  /// A free or unfree runs on this interface.
+  final bool working;
+
   @override
   Widget build(BuildContext context) {
     final p = KeelPalette.of(context);
     final i = iface;
-    final (tone, label) = interfaceStateBadge(i.state);
+    final free = i.free;
+    final (tone, label) = free
+        ? (KeelTone.neutral, 'Free')
+        : interfaceStateBadge(i.state);
     final op = i.operation;
     final busy = op?.isConnecting ?? false;
-    final canPick = onPick != null && !busy;
+    final canPick = onPick != null && !busy && enabled;
     final connected = i.isConnected;
+    final onFree = this.onFree;
+    final onUseAgain = this.onUseAgain;
+
+    final Widget pick;
+    if (connected || free) {
+      pick = OutlinedButton(
+        style: KeelButtonSize.small,
+        onPressed: canPick ? onPick : null,
+        child: Text(
+          'Change network',
+          semanticsLabel: 'Change network on ${i.name}',
+        ),
+      );
+    } else {
+      pick = FilledButton(
+        style: KeelButtonSize.small,
+        onPressed: canPick && i.state != InterfaceState.unavailable
+            ? onPick
+            : null,
+        child: Text('Connect', semanticsLabel: 'Connect ${i.name}'),
+      );
+    }
 
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: KeelSpace.s4),
@@ -57,7 +106,12 @@ class InterfaceCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: KeelSpace.s3),
-          if (connected || i.ssid != null) ...[
+          if (free)
+            Text(
+              'Reserved for later use',
+              style: KeelText.body.copyWith(color: p.inkMuted),
+            )
+          else if (connected || i.ssid != null) ...[
             Text(
               i.ssid ?? 'Unknown network',
               style: KeelText.bodyLg.copyWith(color: p.ink),
@@ -83,24 +137,36 @@ class InterfaceCard extends StatelessWidget {
             const SizedBox(height: KeelSpace.s3),
             _OperationView(op: op),
           ],
-          const SizedBox(height: KeelSpace.s4),
-          if (connected)
-            OutlinedButton(
-              style: KeelButtonSize.small,
-              onPressed: canPick ? onPick : null,
-              child: Text(
-                'Change network',
-                semanticsLabel: 'Change network on ${i.name}',
-              ),
-            )
-          else
-            FilledButton(
-              style: KeelButtonSize.small,
-              onPressed: canPick && i.state != InterfaceState.unavailable
-                  ? onPick
-                  : null,
-              child: Text('Connect', semanticsLabel: 'Connect ${i.name}'),
+          if (working) ...[
+            const SizedBox(height: KeelSpace.s3),
+            KeelStatus(
+              tone: KeelTone.signal,
+              label: free ? 'Bringing ${i.name} back…' : 'Freeing ${i.name}…',
             ),
+          ],
+          const SizedBox(height: KeelSpace.s4),
+          Wrap(
+            spacing: KeelSpace.s2,
+            runSpacing: KeelSpace.s2,
+            children: [
+              if (free)
+                FilledButton(
+                  style: KeelButtonSize.small,
+                  onPressed: enabled && onUseAgain != null ? onUseAgain : null,
+                  child: Text(
+                    'Use again',
+                    semanticsLabel: 'Use ${i.name} again',
+                  ),
+                ),
+              pick,
+              if (!free && onFree != null)
+                TextButton(
+                  style: KeelButtonSize.small,
+                  onPressed: enabled && !busy ? onFree : null,
+                  child: Text('Free', semanticsLabel: 'Free ${i.name}'),
+                ),
+            ],
+          ),
         ],
       ),
     );

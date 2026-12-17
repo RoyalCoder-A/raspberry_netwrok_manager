@@ -8,6 +8,7 @@ import '../../models/pi.dart';
 import '../../net/phone_wifi.dart';
 import '../wifi/network_picker_page.dart';
 import 'dashboard_controller.dart';
+import 'free_dialog.dart';
 import 'interface_card.dart';
 import 'pin_dialog.dart';
 
@@ -136,6 +137,28 @@ class _DashboardPageState extends State<DashboardPage> {
     if (attempted == true) await c.refresh();
   }
 
+  Future<void> _free(NetInterface iface) async {
+    final c = _controller;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) =>
+          FreeDialog(iface: iface.name, carriesAppIp: c.carriesAppIp(iface)),
+    );
+    if (confirmed != true || !mounted) return;
+    _showError(await c.free(iface.name));
+  }
+
+  Future<void> _unfree(String iface) async {
+    _showError(await _controller.unfree(iface));
+  }
+
+  void _showError(String? error) {
+    if (error == null || !mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(error)));
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -251,6 +274,10 @@ class _DashboardPageState extends State<DashboardPage> {
             key: ValueKey('iface-${i.name}'),
             iface: i,
             onPick: () => _openPicker(i.name),
+            onFree: _controller.canFree(i) ? () => _free(i) : null,
+            onUseAgain: i.free ? () => _unfree(i.name) : null,
+            enabled: _controller.freeingIface == null,
+            working: _controller.freeingIface == i.name,
           ),
         ],
       if (ethernet.isNotEmpty) ...[

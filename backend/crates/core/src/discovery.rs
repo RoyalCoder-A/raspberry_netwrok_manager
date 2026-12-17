@@ -34,8 +34,8 @@ fn is_virtual(iface: &str) -> bool {
             .any(|p| iface.starts_with(p))
 }
 
-/// RFC1918: 10/8, 172.16/12, 192.168/16.
-fn is_rfc1918(ip: Ipv4Addr) -> bool {
+/// Whether `ip` is a private RFC1918 address: 10/8, 172.16/12, 192.168/16.
+pub fn is_rfc1918(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }

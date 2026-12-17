@@ -102,6 +102,9 @@ abstract final class PiRemoteError {
   static const invalidInput = 'invalid_input';
   static const notFound = 'not_found';
   static const busy = 'busy';
+
+  /// `free` refused: no other Wi-Fi/Ethernet interface is connected.
+  static const conflict = 'conflict';
   static const unavailable = 'unavailable';
   static const unauthorized = 'unauthorized';
   static const badCommand = 'bad_command';
@@ -193,6 +196,16 @@ abstract class PiLink {
     String ssid,
     String? password,
   );
+
+  /// Frees [iface] (command `free`): disconnects it and keeps it disconnected,
+  /// reserved for later use. Returns the updated interface. The Pi rejects it
+  /// with remote code [PiRemoteError.conflict] when no other interface is
+  /// connected, or [PiRemoteError.busy] while a connect runs on [iface].
+  Future<NetInterface> wifiFree(String iface);
+
+  /// Lets [iface] autoconnect again (command `unfree`). Returns the updated
+  /// interface.
+  Future<NetInterface> wifiUnfree(String iface);
 
   /// Whether the link is connected (set by [connect], cleared by
   /// [disconnect] or a dropped link).
@@ -291,7 +304,8 @@ class PlatformPiLink implements PiLink {
   /// Overall timeout for `status` and `scan` (first page).
   final Duration queryTimeout;
 
-  /// Timeout for the `connect` command's acknowledgement.
+  /// Timeout for the acknowledgement of the `connect`, `free` and `unfree`
+  /// commands.
   final Duration connectAckTimeout;
 
   /// Timeout for each `page` command.
@@ -494,6 +508,31 @@ class PlatformPiLink implements PiLink {
       throw _log('connect', _protocol('Invalid operation: ${e.message}'));
     }
   });
+
+  @override
+  Future<NetInterface> wifiFree(String iface) => _ifaceCommand('free', iface);
+
+  @override
+  Future<NetInterface> wifiUnfree(String iface) =>
+      _ifaceCommand('unfree', iface);
+
+  /// Runs a single-page `{"op": op, "iface": iface}` command whose result
+  /// data is `{"interface": {...}}`.
+  Future<NetInterface> _ifaceCommand(String op, String iface) =>
+      _serial(() async {
+        final s = _requireSession();
+        final result = await _command(
+          s,
+          {'op': op, 'iface': iface},
+          op: op,
+          timeout: connectAckTimeout,
+        );
+        try {
+          return NetInterface.fromWrappedJson(result['data']);
+        } on FormatException catch (e) {
+          throw _log(op, _protocol('Invalid $op result: ${e.message}'));
+        }
+      });
 
   List<T> _parseItems<T>(
     List<Object?> items,

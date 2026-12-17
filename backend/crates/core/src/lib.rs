@@ -5,6 +5,7 @@
 
 pub mod device_name;
 pub mod discovery;
+pub mod free;
 pub mod pin;
 pub mod token;
 pub mod wifi;
@@ -23,6 +24,10 @@ pub enum Error {
     /// The resource is busy (e.g. a connect is already running) → HTTP 409.
     #[error("busy: {0}")]
     Busy(String),
+    /// The request conflicts with the current state (e.g. freeing an
+    /// interface while no other interface is connected) → HTTP 409.
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// A required system service (e.g. NetworkManager) isn't reachable → 503.
     #[error("unavailable: {0}")]
     Unavailable(String),

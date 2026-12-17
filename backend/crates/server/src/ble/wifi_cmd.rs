@@ -1,11 +1,12 @@
 //! Wi-Fi provisioning over BLE: the WifiCommand / WifiResult protocol.
 //!
 //! Everything here is plain, platform-independent code (no BlueZ types), so
-//! it is unit-tested on every platform:
+//! it compiles and is checked on every platform:
 //!
 //! - [`CommandBuffer`]: reassembles offset writes into one JSON command.
 //! - [`parse_command`]: JSON → [`Command`].
 //! - [`paginate`]: splits a list into result pages of ≤ [`MAX_RESULT_LEN`] bytes.
+//! - [`single_result`]: one-page result (free/unfree) of ≤ [`MAX_RESULT_LEN`] bytes.
 //! - [`execute`]: runs a command against the [`WifiService`].
 //! - [`CommandStates`]: per-device buffer, in-flight command and last result.
 //!
@@ -16,7 +17,7 @@ use std::{collections::HashMap, fmt};
 
 use rpi_netmgr_core::{
     Error,
-    wifi::{ConnectRequest, ConnectTask, Operation, WifiService},
+    wifi::{ConnectRequest, ConnectTask, InterfaceStatus, Operation, WifiService},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,13 +38,16 @@ pub const MAX_DEVICES: usize = 16;
 // Ops and error codes
 // ---------------------------------------------------------------------------
 
-/// A command name. JSON: `"status"` | `"scan"` | `"connect"` | `"page"`.
+/// A command name. JSON: `"status"` | `"scan"` | `"connect"` | `"free"` |
+/// `"unfree"` | `"page"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
     Status,
     Scan,
     Connect,
+    Free,
+    Unfree,
     Page,
 }
 
@@ -53,6 +57,8 @@ impl Op {
             Self::Status => "status",
             Self::Scan => "scan",
             Self::Connect => "connect",
+            Self::Free => "free",
+            Self::Unfree => "unfree",
             Self::Page => "page",
         }
     }
@@ -62,6 +68,8 @@ impl Op {
             "status" => Some(Self::Status),
             "scan" => Some(Self::Scan),
             "connect" => Some(Self::Connect),
+            "free" => Some(Self::Free),
+            "unfree" => Some(Self::Unfree),
             "page" => Some(Self::Page),
             _ => None,
         }
@@ -75,6 +83,9 @@ pub enum ErrorCode {
     InvalidInput,
     NotFound,
     Busy,
+    /// The request conflicts with the current state (free: no other
+    /// connected interface).
+    Conflict,
     Unavailable,
     Unauthorized,
     BadCommand,
@@ -87,6 +98,7 @@ impl From<&Error> for ErrorCode {
             Error::InvalidInput(_) => Self::InvalidInput,
             Error::NotFound(_) => Self::NotFound,
             Error::Busy(_) => Self::Busy,
+            Error::Conflict(_) => Self::Conflict,
             Error::Unavailable(_) | Error::Command(_) => Self::Unavailable,
             Error::Unauthorized => Self::Unauthorized,
         }
@@ -207,6 +219,12 @@ pub enum AsyncCommand {
         iface: String,
         request: ConnectRequest,
     },
+    Free {
+        iface: String,
+    },
+    Unfree {
+        iface: String,
+    },
 }
 
 impl AsyncCommand {
@@ -215,6 +233,8 @@ impl AsyncCommand {
             Self::Status => Op::Status,
             Self::Scan { .. } => Op::Scan,
             Self::Connect { .. } => Op::Connect,
+            Self::Free { .. } => Op::Free,
+            Self::Unfree { .. } => Op::Unfree,
         }
     }
 }
@@ -249,6 +269,12 @@ enum RawCommand {
         ssid: String,
         #[serde(default)]
         password: Option<String>,
+    },
+    Free {
+        iface: String,
+    },
+    Unfree {
+        iface: String,
     },
     Page {
         page: u32,
@@ -294,6 +320,8 @@ pub fn parse_command(map: serde_json::Map<String, Value>) -> Result<Command, Rej
             })?;
             Command::Run(AsyncCommand::Connect { iface, request })
         }
+        RawCommand::Free { iface } => Command::Run(AsyncCommand::Free { iface }),
+        RawCommand::Unfree { iface } => Command::Run(AsyncCommand::Unfree { iface }),
         RawCommand::Page { page } => Command::Page(page as usize),
     })
 }
@@ -362,6 +390,48 @@ pub fn connect_result(operation: &Operation) -> Vec<u8> {
         pages: 1,
         data: &ConnectData { operation },
     })
+}
+
+/// `{"op":<op>,"ok":true,"page":0,"pages":1,"data":{"interface":{…}}}` for
+/// free/unfree, at most [`MAX_RESULT_LEN`] bytes.
+///
+/// Worst case unsanitized (15-byte name, 32-byte SSID of control characters
+/// escaped as `\u00XX`, an operation whose 32-byte SSID is all `"`/`\`,
+/// longest enum values, `"free":false`) is 533 bytes. So, like
+/// [`paginate`], if it doesn't fit, control characters are replaced with
+/// U+FFFD (≤ 96 bytes for the SSID, ≤ 437 bytes in total); if it still
+/// doesn't fit, the result is `too_large`.
+pub fn interface_result(op: Op, status: &InterfaceStatus) -> Result<Vec<u8>, ErrorCode> {
+    let interface = serde_json::to_value(status).map_err(|_| ErrorCode::Unavailable)?;
+    let mut data = Value::Object(serde_json::Map::from_iter([(
+        "interface".to_owned(),
+        interface,
+    )]));
+    single_result(op, &mut data)
+}
+
+/// `{"op":<op>,"ok":true,"page":0,"pages":1,"data":<data>}`, at most
+/// [`MAX_RESULT_LEN`] bytes. Too long → `data` is sanitized (see
+/// [`paginate`]); still too long → `too_large`.
+pub fn single_result(op: Op, data: &mut Value) -> Result<Vec<u8>, ErrorCode> {
+    let page = |data: &Value| {
+        to_bytes(&PageResult {
+            op,
+            ok: true,
+            page: 0,
+            pages: 1,
+            data,
+        })
+    };
+    let mut bytes = page(data);
+    if bytes.len() > MAX_RESULT_LEN {
+        sanitize(data);
+        bytes = page(data);
+        if bytes.len() > MAX_RESULT_LEN {
+            return Err(ErrorCode::TooLarge);
+        }
+    }
+    Ok(bytes)
 }
 
 /// Splits `items` into pages `{"op","ok":true,"page":i,"pages":n,"data":[…]}`
@@ -483,6 +553,16 @@ pub async fn execute(wifi: &WifiService, cmd: AsyncCommand) -> Execution {
             task: None,
         }
     };
+    let single = |status: Result<InterfaceStatus, Error>| {
+        let result = status
+            .map_err(|err| ErrorCode::from(&err))
+            .and_then(|status| interface_result(op, &status))
+            .unwrap_or_else(|code| error_result(Some(op), code));
+        Execution {
+            outcome: Outcome::Single(result),
+            task: None,
+        }
+    };
     match cmd {
         AsyncCommand::Status => match wifi.interfaces().await {
             Ok(list) => paged(list.iter().map(serde_json::to_value).collect()),
@@ -501,6 +581,8 @@ pub async fn execute(wifi: &WifiService, cmd: AsyncCommand) -> Execution {
                 Err(err) => fail(&err),
             }
         }
+        AsyncCommand::Free { iface } => single(wifi.free(&iface).await),
+        AsyncCommand::Unfree { iface } => single(wifi.unfree(&iface).await),
     }
 }
 

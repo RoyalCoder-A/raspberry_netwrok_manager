@@ -9,14 +9,18 @@ mod state;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
-use rpi_netmgr_core::{token::ApiToken, wifi::WifiService};
-use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle};
+use rpi_netmgr_core::{free::FreeStore, token::ApiToken, wifi::WifiService};
+use tokio::{net::TcpListener, signal, sync::watch, task::JoinHandle, time::MissedTickBehavior};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{config::Config, state::AppState};
 
 /// How long to wait for background tasks to stop after the HTTP server.
 const TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often freed interfaces are re-applied.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound for the reconcile before the server starts listening.
+const STARTUP_RECONCILE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,9 +34,15 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
     let token = Arc::new(load_token(&config).await?);
-    let wifi = Arc::new(WifiService::new(net::backend()));
+    let free_store = load_free_store(&config).await?;
+    let wifi = Arc::new(WifiService::new(net::backend()).with_free_store(free_store));
+
+    // Re-apply freed interfaces once before serving (autoconnect is
+    // runtime-only in NetworkManager, so it was reset by a reboot).
+    reconcile_free(&wifi, STARTUP_RECONCILE_TIMEOUT).await;
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    let reconcile_task = spawn_reconciler(Arc::clone(&wifi), stop_rx.clone());
     let ble_task = spawn_ble(&config, Arc::clone(&wifi), Arc::clone(&token), stop_rx);
 
     let state = AppState {
@@ -58,6 +68,12 @@ async fn main() -> anyhow::Result<()> {
     {
         tracing::warn!("BLE service did not stop in time");
     }
+    if tokio::time::timeout(TASK_SHUTDOWN_TIMEOUT, reconcile_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("free-interface reconciler did not stop in time");
+    }
 
     served?;
     Ok(())
@@ -74,6 +90,67 @@ async fn load_token(config: &Config) -> anyhow::Result<ApiToken> {
         .with_context(|| format!("loading or creating the API token file {shown}"))?;
     tracing::info!("API token loaded from {shown}");
     Ok(token)
+}
+
+/// Loads the set of freed interfaces from `FREE_IFACES_FILE`. A missing file
+/// is an empty set; an unreadable or corrupt one is logged and treated as
+/// empty, so this only fails if the blocking task itself fails.
+async fn load_free_store(config: &Config) -> anyhow::Result<FreeStore> {
+    let path = config.free_ifaces_file.clone();
+    let (store, warning) = tokio::task::spawn_blocking(move || FreeStore::load(path))
+        .await
+        .context("free interfaces task failed")?;
+    if let Some(warning) = warning {
+        tracing::warn!("free interfaces file: {warning}");
+    }
+    tracing::info!(
+        free = ?store.names(),
+        "free interfaces loaded from {}",
+        store.path().display()
+    );
+    Ok(store)
+}
+
+/// Runs one [`WifiService::reconcile_free`], bounded by `limit`. Failures
+/// are only logged.
+async fn reconcile_free(wifi: &WifiService, limit: Duration) {
+    match tokio::time::timeout(limit, wifi.reconcile_free()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "re-applying free interfaces failed"),
+        Err(_) => tracing::warn!("re-applying free interfaces timed out"),
+    }
+}
+
+/// Re-applies the freed interfaces every [`RECONCILE_INTERVAL`] (covers a
+/// replugged dongle, a NetworkManager restart or autoconnect being turned
+/// back on elsewhere) until `stop` turns `true` or its sender is dropped.
+fn spawn_reconciler(wifi: Arc<WifiService>, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + RECONCILE_INTERVAL,
+            RECONCILE_INTERVAL,
+        );
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = ticks.tick() => {}
+                changed = stop.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                _ = reconcile_free(&wifi, RECONCILE_INTERVAL) => {}
+                _ = stop.wait_for(|stopped| *stopped) => break,
+            }
+        }
+        tracing::debug!("free-interface reconciler stopped");
+    })
 }
 
 /// Starts the BLE task (IP discovery and BLE Wi-Fi management) if it is

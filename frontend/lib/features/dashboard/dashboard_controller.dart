@@ -7,6 +7,7 @@ import '../../ble/pi_link.dart';
 import '../../data/pi_secrets.dart';
 import '../../models/network.dart';
 import '../../models/pi.dart';
+import '../wifi/network_picker_controller.dart' show transportErrorText;
 import '../wifi/wifi_transport.dart';
 
 /// Creates an HTTP client for the Pi at [host]:[port] with the API [token].
@@ -74,6 +75,7 @@ class DashboardController extends ChangeNotifier {
   bool _networkManagerDown = false;
   bool _autoPickerDecided = false;
   bool _closed = false;
+  String? _freeingIface;
   int _generation = 0;
 
   PiApiClient? _client;
@@ -104,6 +106,9 @@ class DashboardController extends ChangeNotifier {
 
   /// True while a reload runs and [status] is still shown.
   bool get refreshing => _refreshing;
+
+  /// The interface a [free] or [unfree] (and its reload) runs on, or null.
+  String? get freeingIface => _freeingIface;
 
   bool get _hasDataPhase =>
       _phase == DashboardPhase.online ||
@@ -211,7 +216,8 @@ class DashboardController extends ChangeNotifier {
   Future<void> retry() => start();
 
   /// Once, after the first load: the first disconnected Wi-Fi interface if
-  /// no Wi-Fi interface is connected, else null.
+  /// no Wi-Fi interface is connected, else null. Free interfaces are ignored,
+  /// so nothing opens when the only disconnected ones are free.
   String? takeAutoPickerInterface() {
     final status = _status;
     if (_autoPickerDecided ||
@@ -221,7 +227,7 @@ class DashboardController extends ChangeNotifier {
       return null;
     }
     _autoPickerDecided = true;
-    final wifi = status.wifiInterfaces;
+    final wifi = status.wifiInterfaces.where((i) => !i.free).toList();
     if (wifi.isEmpty || wifi.any((i) => i.isConnected)) return null;
     for (final i in wifi) {
       if (i.state == InterfaceState.disconnected) return i.name;
@@ -253,6 +259,84 @@ class DashboardController extends ChangeNotifier {
   /// can't reach).
   WifiTransport? get fallbackTransport =>
       _phase == DashboardPhase.online ? bleTransport : null;
+
+  /// Whether the Free action applies to [iface]: a Wi-Fi interface that
+  /// isn't free, while some *other* Wi-Fi/Ethernet interface is connected
+  /// with a private (RFC1918) IPv4 and isn't free itself. Mirrors the
+  /// backend's safety rule; the backend stays authoritative.
+  bool canFree(NetInterface iface) {
+    final status = _status;
+    if (!_hasDataPhase || status == null || _networkManagerDown) return false;
+    if (iface.free ||
+        iface.kind != InterfaceKind.wifi ||
+        iface.state == InterfaceState.unavailable) {
+      return false;
+    }
+    return status.interfaces.any(
+      (o) =>
+          o.name != iface.name && !o.free && o.isConnected && isRfc1918(o.ipv4),
+    );
+  }
+
+  /// Whether the app talks HTTP to the Pi over [iface]'s IP, so freeing it
+  /// cuts that path (the app then reconnects over another interface).
+  bool carriesAppIp(NetInterface iface) {
+    final ip = iface.ipv4;
+    return _phase == DashboardPhase.online &&
+        ip != null &&
+        (ip == _clientHost || ip == _info?.ip);
+  }
+
+  /// Frees [iface] (HTTP when online, else BLE), then reloads. Returns a
+  /// user-facing error, or null on success (or when nothing ran).
+  Future<String?> free(String iface) => _setFree(iface, free: true);
+
+  /// Makes a freed [iface] usable again, then reloads. Returns a
+  /// user-facing error, or null.
+  Future<String?> unfree(String iface) => _setFree(iface, free: false);
+
+  Future<String?> _setFree(String iface, {required bool free}) async {
+    if (_closed || _freeingIface != null || !_hasDataPhase) return null;
+    final before = _status?.interface(iface);
+    final viaHttp = _phase == DashboardPhase.online && _client != null;
+    // Captured before the call: afterwards the client may be gone.
+    final carried = before != null && carriesAppIp(before);
+    _freeingIface = iface;
+    _notify();
+    String? error;
+    try {
+      final t = transport;
+      try {
+        if (free) {
+          await t.free(iface);
+        } else {
+          await t.unfree(iface);
+        }
+      } on WifiTransportException catch (e) {
+        if (viaHttp &&
+            free &&
+            carried &&
+            e.kind == WifiTransportErrorKind.unreachable) {
+          // The freed interface carried the app's HTTP path, so the response
+          // was lost. The reload re-reads Info over BLE and rebuilds the
+          // client for the Pi's new IP.
+          debugPrint('Dashboard: lost HTTP while freeing $iface, reloading');
+        } else {
+          debugPrint(
+            'Dashboard: ${free ? 'free' : 'unfree'} failed '
+            '(${e.kind.name})',
+          );
+          error = freeErrorText(e, iface);
+        }
+      }
+      if (_closed) return error;
+      await _load();
+    } finally {
+      _freeingIface = null;
+      _notify();
+    }
+    return error;
+  }
 
   // -------------------------------------------------------------------------
 
@@ -321,6 +405,7 @@ class DashboardController extends ChangeNotifier {
               networkManagerDown: status == null,
             );
           case PiApiErrorKind.busy ||
+              PiApiErrorKind.conflict ||
               PiApiErrorKind.notFound ||
               PiApiErrorKind.invalid ||
               PiApiErrorKind.protocol:
@@ -554,6 +639,31 @@ class DashboardController extends ChangeNotifier {
     super.dispose();
   }
 }
+
+/// Whether [ip] is a dotted IPv4 address in a private (RFC1918) range:
+/// 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16. Matches the backend's
+/// `discovery::is_rfc1918`.
+bool isRfc1918(String? ip) {
+  if (ip == null) return false;
+  final parts = ip.split('.');
+  if (parts.length != 4) return false;
+  final o = <int>[];
+  for (final p in parts) {
+    final v = int.tryParse(p);
+    if (v == null || v < 0 || v > 255) return false;
+    o.add(v);
+  }
+  return o[0] == 10 ||
+      (o[0] == 172 && o[1] >= 16 && o[1] <= 31) ||
+      (o[0] == 192 && o[1] == 168);
+}
+
+/// Short user-facing text for a failed free or unfree of [iface].
+String freeErrorText(WifiTransportException e, String iface) =>
+    switch (e.kind) {
+      WifiTransportErrorKind.conflict => 'Connect another interface first.',
+      _ => transportErrorText(e, iface),
+    };
 
 /// Short user-facing text for a BLE failure.
 String linkErrorText(PiLinkError e) => switch (e.kind) {
