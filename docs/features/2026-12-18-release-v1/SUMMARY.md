@@ -1,5 +1,5 @@
 # Release v1.0.0: GitHub releases, one-line installer, README
-**Date:** 2026-12-18 · **Rounds:** 3 · **Status:** Done (code). Rollout (keystore, going public, publishing) follows separately.
+**Date:** 2026-12-18 · **Rounds:** 3 · **Status:** Done and released. The repo is public, and v1.0.0 is published at https://github.com/RoyalCoder-A/raspberry_netwrok_manager/releases/tag/v1.0.0. All 4 assets were verified from outside with an unauthenticated download and `shasum -c`.
 
 ## What
 - `scripts/release.sh X.Y.Z` builds the arm64 backend and a release-signed, ARM-only Android APK, writes checksums, and after confirmation tags, pushes and publishes a GitHub release.
