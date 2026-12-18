@@ -2,6 +2,11 @@
     <!-- BLE presence scan for nearby Pis (flutter_blue_plus, no location). -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
+    <!-- Talking to the Pi's HTTP API on the LAN needs sockets. The debug and
+         profile manifests only add INTERNET for the Flutter tooling, so release
+         builds lacked it and couldn't reach the Pi. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- Android 12+ -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
